@@ -183,16 +183,16 @@ python scripts/check_rollout_status.py --class 0N --task 課題②              
 
 ### クラス別の展開チェックリスト（課題②）
 
-2026-11-06時点。ジョブは`gcloud scheduler jobs list`で確認した実際の設定（再開済みは№01・№02）。**1クラスずつ**、上の順序（ポータル確認 → デプロイ済みの確認 → 再開 → 反映）で進める。
+2026-12-04時点。ジョブは`gcloud scheduler jobs list`で確認した実際の設定（再開済みは№01〜06・№10）。**1クラスずつ**、上の順序（ポータル確認 → デプロイ済みの確認 → 再開 → 反映）で進める。
 
 | クラス | ジョブ | 実行（毎時） | 状態 | 着手の前提 |
 |---|---|---|---|---|
 | №01 | `carewell-class01-task02` | :05 / :35 | **ENABLED（完了）** | 完了（2026-10-29） |
 | №02 | `carewell-class02-task02` | :15 / :45 | **ENABLED（完了）** | 完了（2026-11-06。提出8、4段突合は全PASS） |
-| №03 | `carewell-class03-task02` | :25 / :55 | PAUSED | 同上（№03） |
-| №04 | `carewell-class04-task02` | :05 / :35 | PAUSED | 同上（№04） |
-| №05 | `carewell-class05-task02` | :15 / :45 | PAUSED | 同上（№05） |
-| №06 | `carewell-class06-task02` | :25 / :55 | PAUSED | 名簿の取込み（手順1〜）が先 |
+| №03 | `carewell-class03-task02` | :25 / :55 | **ENABLED（完了）** | 完了（2026-12-04。提出60、4段突合は全PASS） |
+| №04 | `carewell-class04-task02` | :05 / :35 | **ENABLED（完了）** | 完了（2026-12-04。提出31、4段突合は全PASS） |
+| №05 | `carewell-class05-task02` | :15 / :45 | **ENABLED（完了）** | 完了（2026-12-04。提出5、4段突合は全PASS） |
+| №06 | `carewell-class06-task02` | :25 / :55 | **ENABLED（完了）** | 完了（2026-12-04。提出1、4段突合は全PASS） |
 | №07・№09 | `carewell-class07-task02` / `carewell-class09-task02` | :05 / :35 | PAUSED | 正本リスト（名簿）の入力が先 |
 | №08 | `carewell-class08-task02` | :25 / :55 | PAUSED | 本スクリプト群の対象外（課題②は指示待ち） |
 | №10（短縮版） | `carewell-class10-task02` | :15 / :45 | **ENABLED（設定完了、2026-11-28）** | 課題②のみ実施。名簿72名・異動4名・連携設定・非表示/保護まで完了。最初の実提出後に4段突合 |
