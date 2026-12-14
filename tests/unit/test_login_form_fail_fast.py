@@ -114,6 +114,27 @@ class TestLoginFormFailFast:
         assert "_admin" in message
         assert "form.aspx" in message
 
+    def test_retry_wait_lets_playwright_process_frame_events(self):
+        # time.sleepでは同期版Playwrightがフレーム追加のイベントを処理せず、待っている間に
+        # 追加されたログイン用フレームを再探索で見落とす。page.wait_for_timeout で待つ
+        login_frame = MagicMock()
+        engine, page = _make_engine([None, login_frame])
+
+        engine._login()
+
+        page.wait_for_timeout.assert_called_once()
+
+    def test_redact_url_drops_userinfo(self):
+        from playwright_automation import _redact_url
+
+        redacted = _redact_url("https://alice:s3cret@h.example:8443/p?token=XYZ")
+        assert "alice" not in redacted
+        assert "s3cret" not in redacted
+        assert "XYZ" not in redacted
+        assert redacted == "https://h.example:8443/p?<token>"
+        # ポート指定なし・認証情報のみ
+        assert _redact_url("http://bob:pw@h.example/") == "http://h.example/"
+
     def test_redact_url_handles_empty_and_invalid(self):
         from playwright_automation import _redact_url
 

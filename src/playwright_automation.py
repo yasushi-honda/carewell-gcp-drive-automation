@@ -124,12 +124,14 @@ def _redact_url(url: str) -> str:
     """
     try:
         parts = urlsplit(url or "")
+        host = parts.hostname or ""  # `user:pass@` の認証情報を含めない
+        port = f":{parts.port}" if parts.port else ""
     except ValueError:
         return "(解析できないURL)"
-    if not (parts.scheme or parts.netloc or parts.path):
+    if not (parts.scheme or host or parts.path):
         return "(空のURL)"
     keys = sorted(parse_qs(parts.query, keep_blank_values=True))
-    base = f"{parts.scheme}://{parts.netloc}{parts.path}"
+    base = f"{parts.scheme}://{host}{port}{parts.path}"
     return f"{base}?<{','.join(keys)}>" if keys else base
 
 
@@ -319,7 +321,10 @@ class PlaywrightAutomationEngine:
             self.logger.warning(
                 "Login form not found in frames, waiting once for slow frame load"
             )
-            self._wait_for_navigation(CarewellConfig.FRAME_LOAD_WAIT)
+            # time.sleep ではなく page.wait_for_timeout で待つ。同期版Playwrightは、
+            # 待っている間に追加されたフレームのイベントを前者では処理せず、再探索で
+            # 遅れて現れたログイン用フレームを見落とす
+            self.page.wait_for_timeout(CarewellConfig.FRAME_LOAD_WAIT)
             login_frame = self._find_frame_with_selector(
                 CarewellSelectors.LOGIN_USER_ID
             )
