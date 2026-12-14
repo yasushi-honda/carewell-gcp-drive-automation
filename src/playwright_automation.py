@@ -68,7 +68,10 @@ class CarewellSelectors:
     """CSS selectors and URLs for Carewell web service"""
 
     # URLs
-    BASE_URL = "https://jaccw-carewel.study.jp/"
+    # 管理者用の入口(クラス管理・レポート採点がある画面)。2026-12-14のメンテナンスで
+    # `/` は受講者向け(/rpv/)に変わり、管理者用は `/?_admin` に分かれた。
+    # `/` のままだとログイン欄が見つからず180秒でタイムアウトする(全クラス収集停止)。
+    BASE_URL = "https://jaccw-carewel.study.jp/?_admin"
 
     # Login form selectors
     LOGIN_USER_ID = 'input[name="ctl00$masterMain$txtUserID"]'
