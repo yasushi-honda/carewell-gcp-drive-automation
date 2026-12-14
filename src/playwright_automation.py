@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import time
 from typing import Dict, Optional
+from urllib.parse import parse_qs, urlsplit
 
 from google.cloud import secretmanager
 from playwright.sync_api import Browser, Frame, Page, sync_playwright
@@ -112,6 +113,24 @@ class CarewellConfig:
     # Retry settings
     MAX_RETRIES = 3
     RETRY_DELAY = 1000
+
+
+def _redact_url(url: str) -> str:
+    """URLのクエリ・フラグメントの値を除き、キー名だけ残す。
+
+    エラー文面はCloud Runのログと、HTTP 500の応答(main.pyが`str(e)`を返す)に出る。
+    トークンやセッションIDがURLに付いていても出さないため。診断に要るホスト・パス・
+    クエリのキー名(例: `_admin`)は残す。
+    """
+    try:
+        parts = urlsplit(url or "")
+    except ValueError:
+        return "(解析できないURL)"
+    if not (parts.scheme or parts.netloc or parts.path):
+        return "(空のURL)"
+    keys = sorted(parse_qs(parts.query, keep_blank_values=True))
+    base = f"{parts.scheme}://{parts.netloc}{parts.path}"
+    return f"{base}?<{','.join(keys)}>" if keys else base
 
 
 class LoginFormNotFoundError(Exception):
@@ -308,11 +327,16 @@ class PlaywrightAutomationEngine:
             # メインページにfallbackしてfillを180秒待つと、画面変更が原因だと分からない
             # (2026-12-14 インシデント #19)。資格情報は入力せず、原因が分かる形で失敗させる
             frames = ", ".join(
-                f"{f.name or '(main)'}={f.url}" for f in (self.page.frames or [])
+                f"{f.name or '(main)'}={_redact_url(f.url)}"
+                for f in (self.page.frames or [])
             )
+            try:
+                title = self.page.title()
+            except Exception:  # 遷移中・ページ終了後でも、本来のエラーを隠さない
+                title = "(取得できません)"
             raise LoginFormNotFoundError(
                 "ログイン欄が見つかりません(画面変更・入口URL変更の疑い)。"
-                f"url={self.page.url} title={self.page.title()!r} frames=[{frames}] "
+                f"url={_redact_url(self.page.url)} title={title!r} frames=[{frames}] "
                 f"selector={CarewellSelectors.LOGIN_USER_ID}"
             )
 

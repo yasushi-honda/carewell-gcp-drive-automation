@@ -55,7 +55,8 @@ class TestLoginFormFailFast:
 
         # 原因が分かる文面(画面変更の疑い・URL)
         assert "画面変更" in str(exc.value)
-        assert CarewellSelectors.BASE_URL in str(exc.value)
+        assert "jaccw-carewel.study.jp" in str(exc.value)
+        assert "_admin" in str(exc.value)  # どの入口を開いたか(クエリのキー名)
         # 資格情報は文面に含めない
         assert "pass-word" not in str(exc.value)
         assert "user-id" not in str(exc.value)
@@ -92,6 +93,50 @@ class TestLoginFormFailFast:
         assert engine._find_frame_with_selector.call_count == 1
         login_frame.fill.assert_any_call(CarewellSelectors.LOGIN_USER_ID, "user-id")
         login_frame.click.assert_called_once_with(CarewellSelectors.LOGIN_SUBMIT)
+
+    def test_error_message_does_not_leak_url_query_values(self):
+        # URLにトークン等が付いていても、ログ・HTTP 500の応答に値を出さない(キー名だけ)
+        engine, page = _make_engine([None, None])
+        page.url = "https://jaccw-carewel.study.jp/rpv/?k=SECRET-TOKEN-123&_admin"
+        frame = MagicMock()
+        frame.name = "list"
+        frame.url = "https://jaccw-carewel.study.jp/form.aspx?sid=SECRET-SID-456#frag"
+        page.frames = [frame]
+
+        with pytest.raises(LoginFormNotFoundError) as exc:
+            engine._login()
+
+        message = str(exc.value)
+        assert "SECRET-TOKEN-123" not in message
+        assert "SECRET-SID-456" not in message
+        # 診断に要る情報(ホスト・パス・クエリのキー名)は残る
+        assert "jaccw-carewel.study.jp/rpv/" in message
+        assert "_admin" in message
+        assert "form.aspx" in message
+
+    def test_redact_url_handles_empty_and_invalid(self):
+        from playwright_automation import _redact_url
+
+        assert _redact_url("") == "(空のURL)"
+        assert _redact_url(None) == "(空のURL)"
+        assert _redact_url("http://[bad") == "(解析できないURL)"
+        assert (
+            _redact_url("https://h.example/p?a=1&b=2#x") == "https://h.example/p?<a,b>"
+        )
+        assert _redact_url("https://h.example/p") == "https://h.example/p"
+
+    def test_title_failure_does_not_mask_login_error(self):
+        # 遷移中などで page.title() が例外を出しても、本来のエラーに置き換わらない
+        engine, page = _make_engine([None, None])
+        page.title.side_effect = [
+            "ケアウェル",  # goto直後のログ用
+            RuntimeError("Execution context was destroyed"),  # エラー文面用
+        ]
+
+        with pytest.raises(LoginFormNotFoundError) as exc:
+            engine._login()
+
+        assert "画面変更" in str(exc.value)
 
     def test_error_is_plain_exception_subclass(self):
         # main.pyの最上位 `except Exception` でERRORログ+HTTP 500になる(アラートが鳴る)
