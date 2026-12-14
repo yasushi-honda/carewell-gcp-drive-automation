@@ -42,6 +42,7 @@ Kiro-style Spec Driven Development implementation using claude code slash comman
 - [ ] Cloud Scheduler ジョブ数は？ → 全32ジョブ（ENABLED22/PAUSED10、2026-11-14時点）。ファイル収集は課題①8ジョブ(№01〜07・09)がENABLED(2026-08-31 resume済み)。課題②は**№01〜06がENABLED**（№01は2026-10-29、№02は2026-11-06、№03〜06は2026-12-04に収集・出欠確認まで完了。ENABLED件数は2026-11-14時点の記録より+4）で、№07・09はPAUSED（展開は`docs/class-rollout-runbook.md`「3.5 課題②の受け入れ」）。№08の課題①は2026-11-14にresume済み(ポータル上の名称が「№08（山形県対象）」のため`PORTAL_CLASS_NAME_ALIASES`で対応、PR #110)、№08の課題②と№10の課題①はPAUSED。**№10（短縮版）は課題②のみ実施で、2026-11-28に名簿72名・連携設定・課題②ジョブresumeまで完了**（ENABLED件数は上記の時点より+1。詳細は`docs/class-rollout-runbook.md`「№10（短縮版）は課題②のみ」）。レガシー`pattern1〜10`（別システム管理・触らない）は全てENABLED。旧`student-sync-daily`はPAUSED（令和8年度は無効化）、新規`carewell-attendance-roster-sync`（出欠管理名簿→Firestore同期、15分間隔）がENABLED。詳細: `docs/SERVICE_SHUTDOWN_AND_RESUME.md`
 - [ ] 問題発生時に最初にやることは？ → CLAUDE.md CRITICAL を読む
 - [ ] Cloud Run ログの確認コマンドは？ → `gcloud logging read ...`（収集結果の一覧は氏名が出ない`scripts/check_collection_status.py`、収集から表示までの突合は`scripts/verify_task_rollout.py`。ログを広い条件で引くとダウンロード行に受講者の氏名が出る）
+- [ ] 収集の入口（提出元ポータル）のURLは？ → `https://jaccw-carewel.study.jp/?_admin`（管理者用。`/` は受講者向けの `/rpv/` に振り分けられ、収集には使えない。2026-12-14のメンテナンスで変更、`CarewellSelectors.BASE_URL`、インシデント #19）
 - [ ] Dashboard の URL は？ → `https://carewell-dashboard-2026.web.app/`
 - [ ] 受講生同期の自動実行タイミングは？ → 毎日 JST 02:00
 - [ ] Dashboardの内容確認（件数・表示の確認）にログインは要るか？ → **不要**（閲覧系は認証で塞いでいない）。ユーザーにログインを頼まない。管理者ログインは手動同期など書き込み系だけ（`docs/admin-authentication.md`、runbook「Dashboardの確認」）
@@ -298,6 +299,7 @@ Before committing changes to Firestore-related code:
 | 16 | External File Dependency Before Self-Check | 2026-09-11 | 外部作業用ファイルへの永続依存を検討しかけた | ✅ **クライアント/委託先に依頼・外部ファイルに依存する前に、自プロジェクト群内の既存データソースを確認**（詳細: `docs/common-mistakes.md` #16） |
 | 17 | Timeout Misdetected as Confirmed Zero | 2026-09-11 | 提出0件をログのみで断定しかけた | ✅ **ログの数値だけで断定せず直接ソースを確認。タイムアウト＝異常とタイムアウト＝正常(要素不在)を区別**（詳細: `docs/common-mistakes.md` #17） |
 | 18 | Class Not Found Misread as Not Yet Created | 2026-11-14 | №08の収集が始まらず、先方へ誤った依頼をしかけた | ✅ **ログの「見つからない=未作成」を直接確認せず断定しない。完全一致の探索は表記ゆれ（接尾辞等）で「存在しない」と同じ結果になる**（詳細: `docs/common-mistakes.md` #18） |
+| 19 | Portal Entry URL Split into Learner / Admin | 2026-12-14 | 全クラスの収集が18:00 JST以降ログインで停止 | ✅ **提出元ポータルの画面が大きく変わって見えたら、セレクタの改修より先に入口URL・役割別の入口を疑い、運営側に確認する**（管理者用は`/?_admin`、`/`は受講者向け。詳細: `docs/common-mistakes.md` #19） |
 
 ### 🚨 最重要パターン
 
