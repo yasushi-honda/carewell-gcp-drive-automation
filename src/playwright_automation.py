@@ -114,6 +114,14 @@ class CarewellConfig:
     RETRY_DELAY = 1000
 
 
+class LoginFormNotFoundError(Exception):
+    """ログイン欄が見つからない(提出元ポータルの画面・入口URLが変わった疑い)。
+
+    資格情報を入力せずに失敗させるための専用の例外。main.pyの最上位の
+    `except Exception` でERRORログとHTTP 500になり、アラートが鳴る。
+    """
+
+
 class ContextLoggerAdapter(logging.LoggerAdapter):
     """
     Custom LoggerAdapter that prepends context to all log messages.
@@ -288,8 +296,25 @@ class PlaywrightAutomationEngine:
         # Find login frame
         login_frame = self._find_frame_with_selector(CarewellSelectors.LOGIN_USER_ID)
         if not login_frame:
-            self.logger.warning("Login form not found in frames, using main page")
-            login_frame = self.page
+            # 読み込みが遅いだけの場合に備え、待ってから1回だけ探し直す
+            self.logger.warning(
+                "Login form not found in frames, waiting once for slow frame load"
+            )
+            self._wait_for_navigation(CarewellConfig.FRAME_LOAD_WAIT)
+            login_frame = self._find_frame_with_selector(
+                CarewellSelectors.LOGIN_USER_ID
+            )
+        if not login_frame:
+            # メインページにfallbackしてfillを180秒待つと、画面変更が原因だと分からない
+            # (2026-12-14 インシデント #19)。資格情報は入力せず、原因が分かる形で失敗させる
+            frames = ", ".join(
+                f"{f.name or '(main)'}={f.url}" for f in (self.page.frames or [])
+            )
+            raise LoginFormNotFoundError(
+                "ログイン欄が見つかりません(画面変更・入口URL変更の疑い)。"
+                f"url={self.page.url} title={self.page.title()!r} frames=[{frames}] "
+                f"selector={CarewellSelectors.LOGIN_USER_ID}"
+            )
 
         # Fill and submit login form
         self.logger.info("Submitting login credentials")

@@ -1,0 +1,98 @@
+"""
+ログイン欄が見つからないときの即時失敗(画面変更の早期検知)。
+
+背景: 2026-12-14のメンテナンスでケアウェルが入口URLを分けた際、収集コードはログイン欄が
+見つからないと「メインページで続行」して`fill`を180秒待ち、`TimeoutError`で失敗した。
+文面からは「画面が変わった」ことが分からず、原因の特定が遅れた(インシデント #19)。
+ログイン欄が(読み込み待ちの再試行をしても)見つからないときは、資格情報を入力せずに、
+原因が分かる専用の例外で即座に失敗させる。
+"""
+
+import sys
+from unittest.mock import MagicMock
+
+import pytest
+
+sys.path.insert(0, "src")
+
+from playwright_automation import (  # noqa: E402
+    CarewellSelectors,
+    LoginFormNotFoundError,
+    PlaywrightAutomationEngine,
+)
+
+
+def _make_engine(find_results):
+    """_loginが使う外部依存を差し替えたエンジンを返す。
+
+    find_results: _find_frame_with_selector の戻り値を順に返すリスト
+    """
+    engine = PlaywrightAutomationEngine(class_name="テスト", task_id="課題①")
+    engine._get_credentials = MagicMock(return_value=("user-id", "pass-word"))
+    engine._wait_for_navigation = MagicMock()
+    engine._find_frame_with_selector = MagicMock(side_effect=find_results)
+
+    page = MagicMock()
+    page.url = CarewellSelectors.BASE_URL
+    page.title.return_value = "ケアウェル"
+    main_frame = MagicMock()
+    main_frame.name = ""
+    main_frame.url = CarewellSelectors.BASE_URL
+    page.frames = [main_frame]
+    context = MagicMock()
+    context.new_page.return_value = page
+    engine.browser = MagicMock()
+    engine.browser.new_context.return_value = context
+    return engine, page
+
+
+class TestLoginFormFailFast:
+    def test_raises_clear_error_when_form_missing_after_retry(self):
+        engine, page = _make_engine([None, None])
+
+        with pytest.raises(LoginFormNotFoundError) as exc:
+            engine._login()
+
+        # 原因が分かる文面(画面変更の疑い・URL)
+        assert "画面変更" in str(exc.value)
+        assert CarewellSelectors.BASE_URL in str(exc.value)
+        # 資格情報は文面に含めない
+        assert "pass-word" not in str(exc.value)
+        assert "user-id" not in str(exc.value)
+
+    def test_does_not_type_credentials_when_form_missing(self):
+        engine, page = _make_engine([None, None])
+
+        with pytest.raises(LoginFormNotFoundError):
+            engine._login()
+
+        # メインページにfallbackして180秒待たない(fill/clickを呼ばない)
+        page.fill.assert_not_called()
+        page.click.assert_not_called()
+
+    def test_retries_once_for_slow_frame_load(self):
+        login_frame = MagicMock()
+        engine, page = _make_engine([None, login_frame])
+
+        engine._login()
+
+        # 1回目に見つからなくても、読み込みを待った2回目で見つかれば通常どおりログインする
+        assert engine._find_frame_with_selector.call_count == 2
+        login_frame.fill.assert_any_call(CarewellSelectors.LOGIN_USER_ID, "user-id")
+        login_frame.fill.assert_any_call(CarewellSelectors.LOGIN_PASSWORD, "pass-word")
+        login_frame.click.assert_called_once_with(CarewellSelectors.LOGIN_SUBMIT)
+
+    def test_normal_login_finds_form_first_time(self):
+        login_frame = MagicMock()
+        engine, page = _make_engine([login_frame])
+
+        engine._login()
+
+        # 通常は再試行せず、従来どおり1回の探索でログインする
+        assert engine._find_frame_with_selector.call_count == 1
+        login_frame.fill.assert_any_call(CarewellSelectors.LOGIN_USER_ID, "user-id")
+        login_frame.click.assert_called_once_with(CarewellSelectors.LOGIN_SUBMIT)
+
+    def test_error_is_plain_exception_subclass(self):
+        # main.pyの最上位 `except Exception` でERRORログ+HTTP 500になる(アラートが鳴る)
+        assert issubclass(LoginFormNotFoundError, Exception)
