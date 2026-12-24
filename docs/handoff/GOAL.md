@@ -11,7 +11,7 @@ Issue #18（出欠確認シートへの課題提出状況の自動反映、令�
 ## 完了の定義
 - [x] 対象8クラス（№01〜07・09）の課題①Cloud Schedulerジョブが安定稼働し、実提出発生時に提出記録シートへ正しく書き込まれる（証明: 実提出発生後、`gcloud logging read`で処理成功ログ確認 + 提出記録シートへの行追加確認）（2026-12-24確認: `verify_task_rollout.py`で件数一致、`check_rollout_status.py`で№01〜09の課題①が「完了」）
 - [x] 8クラス全ての`{No}_受講者リスト_出欠管理`ファイルに「受講者リスト」「課題①」タブが揃い、IMPORTRANGE+XLOOKUP+COUNTIF数式が正しく動作する（証明: 各ファイルの「課題①」タブでIMPORTRANGEエラー`#REF!`なし、出欠確認タブの数式セルが提出/未提出を正しく表示）（2026-12-24確認: `verify_task_rollout.py`で件数一致、`check_rollout_status.py`で№01〜09の課題①が「完了」）
-- [ ] Issue #18を`gh issue close 18`でクローズ
+- [x] Issue #18を`gh issue close 18`でクローズ（2026-12-24 15:25 JST）
 
 ## 進行中のtasks
 - [x] Step 1: 課題①Cloud Schedulerジョブの個別resume（8ジョブ、№01〜07・09、2026-08-31実施）
@@ -24,12 +24,12 @@ Issue #18（出欠確認シートへの課題提出状況の自動反映、令�
 - [x] №03「受講者リスト」タブの正式データ再構築（2026-10-06実施、`merge_student_roster.py --class 03 --commit`、254件書込み・読み戻し一致。グループ列が全角(Ａ〜Ｒ)で届くためパース時にNFKC正規化。対応表は01・02と同一規則をdecision-maker承認のうえ適用）。その後、同日に連携も設定完了（下記）
 - [x] №02 出欠確認の課題①列に数式書込み+非表示化・保護（2026-10-06、№01と同一構造・同一数式。提出25/未提出224、エラー0、提出記録の独立集計=ユニーク25名と一致。`apply_submission_formulas.py --class 02`のdry-runで書込み0件=手作業結果と完全一致を確認）
 - [x] Step 2: 残りクラスの連携（№01〜10の連携設定が完了。2026-12-24に№01〜09の課題①が「完了」と確認。各クラスの経緯は下の運用メモ）
-- [ ] Step 3: 検証は2026-12-24に完了（№07〜09の課題②の反映を含む）。残りはIssue #18のクローズ（クライアントへの完了返信の送信を確認してから閉じる）
+- [x] Step 3: 検証（№07〜09の課題②の反映を含む）とIssue #18のクローズを2026-12-24に完了。完了の返信はdecision-makerが同日に送信（画面で確認）
 - [x] （decision-maker/zenkoukai.jp側）「受講者リスト」タブへの名簿データ入力（№01〜10とも反映済み）
 
 ## 🔄 中断点（in-flight）
 - なし（部分着手のタスクはない。2026-12-24時点）
-- 残り: クライアントへの完了返信（decision-makerが送信）を確認してから、Issue #18をクローズする（2026-12-24に承認済み）
+- **本ミッションは完了（2026-12-24）。起点待ちの項目はなし**。今後の提出は自動で反映される
 - 検証コマンド: `.venv/bin/python scripts/check_rollout_status.py`（課題②は`--task 課題②`）、収集から表示までは`scripts/verify_task_rollout.py --class NN --task 課題X`。`gcloud auth login system@jaccw.or.jp`が必要になることがある
 - 運用上の継続事項: `check_rollout_status.py`を実行するときは`scripts/restore_manual_cells.py`（検出のみ）も実行する（手入力のセルは確認して数式に戻すと先方に約束済み。書込みは番号単位の承認）
 - 運用メモ（2026-12-04、課題②の№03〜06）: ①クライアントから「№06までオンライン授業2日目を実施、課題②をダッシュボードと出欠確認表へ反映」の依頼。ポータルは人が数えず、`carewell-class03〜06-task02`をresume（番号単位で承認）→ 手動で前倒し実行する代替手順を使った。②収集OK: №03=62件・№04=35件・№05=6件・№06=1件。提出が多い№03・04は手動実行が約40分かかり、定期実行と重なって`verify_task_rollout.py`が一時的にFAIL（提出記録の行数が追記途中）・UNKNOWN（実行の重なり）になったが、次の定期実行の後に全PASS。**重なった直後のFAILは、収集の終了を待って再実行してから原因を調べる**。③反映（`apply_submission_formulas`・`hide_sensitive_sheets`）は書込み前dry-run（衝突0）→承認→`--commit`。`check_rollout_status`「完了」、課題①の全クラス回帰なし、手入力セルなし。④Dashboardの目視確認は未実施（Playwrightに本番ログインが残りうるため使わず）。decision-makerの確認待ち。⑤クライアント返信文案は提示済み（送信はdecision-maker）。
