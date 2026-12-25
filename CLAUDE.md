@@ -39,6 +39,7 @@ Kiro-style Spec Driven Development implementation using claude code slash comman
 - [ ] Firestore のデータベース名は？ → 年度ごとに分離済み。`src/config/classes.py`の`resolve_firestore_database_id()`で解決（現在＝令和8年度は`carewell-2026`。令和7年度以前の`carewell-native`は別DBとして残存中——クライアント読み取りのdeny-all化はPR-2で実施予定、まだ未実施。2026-09-14 PR-1対応、詳細: `docs/SERVICE_SHUTDOWN_AND_RESUME.md`「年度切替チェックリスト」）
 - [ ] 正しいコレクションパスは？ → `submissions/{class}/tasks/{task}/files/`
 - [ ] 現在のクラス数は？ → 令和8年度（2026年度）は10クラス (№01〜10、№06・07は今年度から追加) を計画中。ただしDrive/Sheets保存先が未検証のため`src/config/classes.py`のscripts側エントリは無効化中（詳細: `docs/SERVICE_SHUTDOWN_AND_RESUME.md`「令和8年度再開ステータス」）
+- [ ] 課題ファイルの収集はどこで動いているか？ → **2026-12-25 から常時稼働機(LaunchDaemon、30分ごと)**。提出元ポータルが Cloud Run を 403 で拒否したため。Cloud Scheduler の収集ジョブは PAUSED のままにする(resume すると常時稼働機は実行しない)。手順: `docs/local-collector-runbook.md`
 - [ ] Cloud Scheduler ジョブ数は？ → 全32ジョブ（ENABLED20/PAUSED12、2026-12-24時点）。ファイル収集は課題①が№01〜09、課題②が№01〜10でENABLED（№07〜09の課題②は2026-12-24にresume・出欠確認まで完了）。№08はポータル上の名称が「№08（山形県対象）」のため`PORTAL_CLASS_NAME_ALIASES`で対応（PR #110）。**№10（短縮版）は課題②のみ実施**で、課題①ジョブはPAUSED（詳細は`docs/class-rollout-runbook.md`「№10（短縮版）は課題②のみ」）。レガシー`pattern1〜10`（別システム管理・触らない）は2026-12-24の確認でPAUSED。旧`student-sync-daily`はPAUSED（令和8年度は無効化）、`carewell-attendance-roster-sync`（出欠管理名簿→Firestore同期、15分間隔）はENABLED。詳細: `docs/SERVICE_SHUTDOWN_AND_RESUME.md`
 - [ ] 問題発生時に最初にやることは？ → CLAUDE.md CRITICAL を読む
 - [ ] Cloud Run ログの確認コマンドは？ → `gcloud logging read ...`（収集結果の一覧は氏名が出ない`scripts/check_collection_status.py`、収集から表示までの突合は`scripts/verify_task_rollout.py`。ログを広い条件で引くとダウンロード行に受講者の氏名が出る）

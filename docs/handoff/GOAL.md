@@ -1,9 +1,14 @@
 ---
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 
 ## 現在のミッション
 Issue #18（出欠確認シートへの課題提出状況の自動反映、令和8年度）の実現。plan-crossreview（grip+codex 4巡）で承認済みの計画に沿って、Cloud Scheduler resume・Google Sheets数式設定・「受講者リスト」タブ整備を進めている。
+
+## 現在の運用(2026-12-26)
+- 2026-12-25 14:15 JST から提出元ポータルが Cloud Run を403で拒否(理由は未確認。過去30日のログに403は無かった)。decision-makerの指示で収集を常時稼働機へ移した(運営への再連絡は不要との判断)。手順は `docs/local-collector-runbook.md`
+- Cloud Scheduler の収集ジョブ19件は PAUSED(2026-12-25 21時台に停止)。名簿同期は ENABLED
+- 12/25 22:40〜12/26 00:15 の手動1周で19件成功、たまっていた14件を保存。新規があった№05〜08と再実行した№09の課題②は突合が全PASS。№09・№10の課題②は00:04〜00:07に一度「クラスが一覧に見つからない」で失敗し、再実行で成功(原因は未確認)
 
 ## 背景・why
 令和7年度の運用シートを調査した結果、バックエンド（Python）のコード変更は不要で、既存Cloud Runシステムが提出記録シートに書き込みさえすれば、Google Sheets側の数式（IMPORTRANGE+XLOOKUP+COUNTIF）だけで自動反映できることが判明。令和8年度用のDrive/Sheets/Cloud Schedulerジョブは2026-08-26に作成済みだったが全20ジョブPAUSEDのまま止まっていたことが真のボトルネックだった。decision-maker明示依頼「数式などについてすべてAIで対応してください」を受け、plan-crossreview（grip+codex）で計画を確定し実施中。
