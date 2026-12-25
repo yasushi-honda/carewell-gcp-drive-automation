@@ -134,6 +134,12 @@ def _kill_tree(pid: int) -> None:
             os.kill(target, signal.SIGKILL)
 
 
+def _halt_if_flagged(work_dir: Path) -> None:
+    """403のフラグが残っていれば、停止ファイルにする(中断されても接続を再開しない)。"""
+    if any((work_dir / "tmp").glob("*/forbidden")):
+        (work_dir / "HALT").write_text("portal_forbidden", encoding="utf-8")
+
+
 def run_child(
     command: list[str], work_dir: Path, timeout: int, env: dict | None = None
 ) -> dict:
@@ -166,6 +172,7 @@ def run_child(
             if process.poll() is None:
                 _kill_tree(process.pid)
                 process.wait()
+            _halt_if_flagged(work_dir)
         if flag.exists():
             return {"status": "forbidden", "outcome": "PORTAL_403"}
         if time.monotonic() >= deadline:
@@ -208,6 +215,9 @@ def run_cycle(
         failures = 0
 
     for job in jobs:
+        if halt.exists():
+            report({"event": "halted", "reason": halt.read_text(encoding="utf-8")})
+            return
         # 周回は数時間かかるので、1件ごとにScheduler側が停止中のままかを確かめる
         if not still_allowed(job):
             report({"event": "aborted", "reason": "scheduler_changed"})
@@ -327,6 +337,33 @@ def _exit_on_signal(signum, frame):
     raise SystemExit(128 + signum)
 
 
+def severity_of(event: dict) -> str:
+    """通知の対象(ERROR)かどうか。"""
+    if event["event"] in ("halted", "aborted", "crashed"):
+        return "ERROR"
+    return "ERROR" if event.get("status") not in (None, "ok") else "INFO"
+
+
+def with_retry(send, attempts: int = 3, wait: float = 5.0) -> None:
+    for attempt in range(1, attempts + 1):
+        try:
+            send()
+            return
+        except Exception:  # noqa: BLE001 最後の失敗は呼び出し元へ
+            if attempt == attempts:
+                raise
+            time.sleep(wait)
+
+
+def guarded(work, emit) -> None:
+    """周回の外側の例外(定義の不一致・ディスク・認証など)も、通知の対象にする。"""
+    try:
+        work()
+    except Exception as e:  # noqa: BLE001 原文は送らない
+        emit({"event": "crashed", "error_type": type(e).__name__})
+        raise
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", required=True, type=Path)
@@ -348,30 +385,34 @@ def main() -> int:
 
     def emit(event: dict) -> None:
         payload = {"run_id": run_id, **event}
-        bad = event["event"] == "halted" or event.get("status") not in (None, "ok")
-        logger.log_struct(payload, severity="ERROR" if bad else "INFO")
         print(json.dumps(payload, ensure_ascii=False), flush=True)
+        severity = severity_of(event)
+        with_retry(lambda: logger.log_struct(payload, severity=severity))
 
     with exclusive_lock(args.work_dir) as locked:
         if not locked:
             print("実行中の周回があるため、何もしません")
             return 0
         # 前回の強制終了で残った一時ファイル(提出ファイルを含みうる)を消す
+        _halt_if_flagged(args.work_dir)
         shutil.rmtree(args.work_dir / "tmp", ignore_errors=True)
         (args.work_dir / "body.json").unlink(missing_ok=True)
-        jobs = select_jobs(fetch_scheduler_jobs())
-        if args.only:
-            jobs = [j for j in jobs if j["name"] == args.only]
-            if not jobs:
-                print(f"対象にないジョブです: {args.only}")
-                return 2
-        run_cycle(
-            jobs,
-            args.work_dir,
-            _child_runner(run_id),
-            emit,
-            _scheduler_still_paused,
-        )
+
+        def work() -> None:
+            jobs = select_jobs(fetch_scheduler_jobs())
+            if args.only:
+                jobs = [j for j in jobs if j["name"] == args.only]
+                if not jobs:
+                    raise ConfigError(f"対象にないジョブです: {args.only}")
+            run_cycle(
+                jobs,
+                args.work_dir,
+                _child_runner(run_id),
+                emit,
+                _scheduler_still_paused,
+            )
+
+        guarded(work, emit)
     return 0
 
 

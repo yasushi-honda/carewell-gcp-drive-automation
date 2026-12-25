@@ -334,6 +334,45 @@ def test_child_is_killed_even_if_process_listing_fails(tmp_path, monkeypatch):
     assert result["status"] == "forbidden"
 
 
+def test_stopped_states_are_alerted():
+    for event in ("halted", "aborted", "crashed"):
+        assert run_cycle.severity_of({"event": event}) == "ERROR"
+    assert run_cycle.severity_of({"event": "alive"}) == "INFO"
+    assert run_cycle.severity_of({"event": "result", "status": "failed"}) == "ERROR"
+
+
+def test_outer_failure_is_reported():
+    events = []
+
+    def work():
+        raise OSError("disk full")
+
+    with pytest.raises(OSError):
+        run_cycle.guarded(work, events.append)
+    assert events == [{"event": "crashed", "error_type": "OSError"}]
+
+
+def test_leftover_403_flag_halts(tmp_path):
+    (tmp_path / "tmp" / "x").mkdir(parents=True)
+    (tmp_path / "tmp" / "x" / "forbidden").touch()
+    run_cycle._halt_if_flagged(tmp_path)
+    assert (tmp_path / "HALT").exists()
+
+
+def test_halt_placed_during_a_cycle_is_honoured(tmp_path):
+    calls = []
+
+    def run(job, work_dir):
+        calls.append(job["name"])
+        (work_dir / "HALT").write_text("manual", encoding="utf-8")
+        return {"status": "ok"}
+
+    run_cycle.run_cycle(
+        run_cycle.select_jobs(_all_jobs()), tmp_path, run, lambda e: None
+    )
+    assert len(calls) == 1
+
+
 class TestStatusScript:
     OK = {"outcome": "OK", "errors": 0}
 
@@ -356,6 +395,19 @@ class TestStatusScript:
         )
         events = [{"local": True}, {"kind": "start"}, None]
         assert status.events_for_state(events, "ENABLED") == [{"kind": "start"}]
+
+    @staticmethod
+    def _events(*names):
+        return [
+            {"timestamp": f"2026-12-26T00:00:0{i}Z", "jsonPayload": {"event": n}}
+            for i, n in enumerate(names)
+        ]
+
+    def test_stopped_or_silent_collector_is_a_problem(self):
+        assert status.local_problem(self._events("result", "halted"), ["MINI"])
+        assert status.local_problem([], ["PAUSED"])
+        assert not status.local_problem(self._events("halted", "result"), ["MINI"])
+        assert not status.local_problem([], ["ENABLED"])
 
     def test_job_without_local_result_keeps_its_state(self):
         assert status.apply_local_result("PAUSED", self.OK, None) == ("PAUSED", self.OK)

@@ -29,6 +29,17 @@
 | 収集(常時稼働機)の失敗・停止 | ジョブの失敗、または自動停止 | 下の「結果を見る」 |
 | 収集(常時稼働機)の生存記録なし | 90分以上記録がない | 電源、FileVault の解錠、ネットワーク、定期実行 |
 
+通知を作り直すとき(生存の確認には、ログベースの指標が先に要る):
+
+```bash
+gcloud logging metrics create carewell_mini_alive_count --project=carewell-automation \
+  --description="collector alive events" \
+  --log-filter='logName="projects/carewell-automation/logs/carewell-mini-result" AND jsonPayload.event="alive"'
+# 続けて scripts/monitoring/mini-collector-*.json を `gcloud monitoring policies create` で作る
+```
+
+生存の通知は、一度でも記録が届いた後の途絶を検知する。
+
 結果を見る(どこからでも可。氏名は含まない):
 
 ```bash

@@ -412,15 +412,26 @@ def fetch_events(hours: int) -> list[dict | None]:
     return events
 
 
-def fetch_local_results(hours: int) -> dict[str, dict]:
+def local_problem(entries: list[dict], states: list[str]) -> str | None:
+    """常時稼働機が止まっていないか。問題があれば理由を返す。"""
+    ordered = sorted(entries, key=lambda e: _parse_ts(e["timestamp"]))
+    events = [(e.get("jsonPayload") or {}).get("event") for e in ordered]
+    stopped = [i for i, e in enumerate(events) if e in ("halted", "aborted", "crashed")]
+    if stopped and "result" not in events[stopped[-1] :]:
+        return f"常時稼働機が止まっています(最新の記録: {events[stopped[-1]]})"
+    if "ENABLED" not in states and "result" not in events:
+        return "期間内に、常時稼働機の実行結果がありません"
+    return None
+
+
+def fetch_local_entries(hours: int) -> list[dict]:
     flt = (
         f'logName="projects/{PROJECT}/logs/{MINI_RESULT_LOG_NAME}" '
-        'AND jsonPayload.event="result"'
+        'AND jsonPayload.event!="alive"'
     )
-    entries = _gcloud_json(
+    return _gcloud_json(
         ["logging", "read", flt, f"--freshness={hours}h", f"--limit={LOG_LIMIT}"]
     )
-    return latest_local_results(entries)
 
 
 def job_name(class_no: str, task: str) -> str:
@@ -448,7 +459,8 @@ def main() -> int:
     try:
         states = fetch_job_states()
         events = fetch_events(args.hours)
-        local = fetch_local_results(args.hours)
+        local_entries = fetch_local_entries(args.hours)
+        local = latest_local_results(local_entries)
     except Exception as e:  # noqa: BLE001 取得失敗は「問題なし」にしない
         print(f"[取得失敗] {type(e).__name__}: {str(e)[:200]}")
         return 2
@@ -465,6 +477,9 @@ def main() -> int:
             )
             rows.append((state, summary))
             print(render_row(cn, task, state, summary))
+    stopped = local_problem(local_entries, [state for state, _ in rows])
+    if stopped:
+        print(f"\n[要確認] {stopped}")
     unattributed, latest = count_unattributed_errors(events)
     if unattributed:
         when = _parse_ts(latest).strftime("%m-%d %H:%M UTC")
@@ -482,7 +497,8 @@ def main() -> int:
         f"\n[注意] 直近{args.hours}時間のログのみ。ジョブが停止中・期間内に実行がなければ"
         "「実行なし」と表示します。クラス・課題を特定できないERRORは「帰属不明」として別に数えます。"
     )
-    return exit_code(rows, args.strict_not_found, unattributed)
+    code = exit_code(rows, args.strict_not_found, unattributed)
+    return 1 if stopped else code
 
 
 if __name__ == "__main__":
