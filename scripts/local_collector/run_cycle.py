@@ -321,7 +321,9 @@ def main() -> int:
     args = parser.parse_args()
     # 停止の指示でも、子プロセスを片付けてから終了する
     signal.signal(signal.SIGTERM, _exit_on_signal)
-    signal.signal(signal.SIGHUP, _exit_on_signal)
+    # nohup で起動されたとき(SIGHUPを無視)は、接続が切れても続ける
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, _exit_on_signal)
     # 親もSchedulerの参照とログ送信で、同じ鍵を使う
     os.environ.update(child_env(Path.home()))
 
