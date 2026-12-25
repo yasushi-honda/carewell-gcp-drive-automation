@@ -6,6 +6,10 @@
 - 経緯・進捗の正本: `docs/handoff/GOAL.md`
 - 設計判断の背景（Issue #18、plan-crossreview 済み）: GOAL.md「背景・why」
 
+> **2026-12-25 以降、収集は常時稼働機で実行している。本書の「ジョブを resume する」手順は、そのまま
+> 実行しない。** 収集の Scheduler ジョブは1件でも resume すると、常時稼働機は全件を実行しなくなる。
+> クラス・課題の追加は `docs/local-collector-runbook.md` を参照。
+
 ## 1. 仕組み（全体像）
 
 ```

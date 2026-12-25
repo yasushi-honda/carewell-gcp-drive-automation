@@ -22,6 +22,17 @@
 
 1周は約1時間半(2026-12-25 の実測、同時実行1)。提出の反映は、最大で約2時間遅れる。
 
+### 初回の構築
+
+1. 常時稼働機で `sudo bash setup_user.sh`(専用ユーザー、Python、ブラウザ)
+2. SSH が利用者を限定している場合は、専用ユーザーを `AllowUsers` に足す
+3. サービスアカウントを作り、ポータルの認証情報2件の参照、収集用 DB の読み書き、ログ送信、
+   Scheduler の参照を付ける。鍵は専用ユーザーの `~/.config/carewell/sa.json`(0600)に置く
+4. 各ジョブの保存先フォルダと提出記録シートを、そのサービスアカウントに編集者として共有する
+5. コードを専用ユーザーの `~/app` に反映し、`sudo bash install_daemon.sh`
+
+クラスや課題を追加したときは、4の共有も必要。
+
 ## 3. 通知
 
 | 通知 | 意味 | まず見るもの |
@@ -35,7 +46,13 @@
 gcloud logging metrics create carewell_mini_alive_count --project=carewell-automation \
   --description="collector alive events" \
   --log-filter='logName="projects/carewell-automation/logs/carewell-mini-result" AND jsonPayload.event="alive"'
-# 続けて scripts/monitoring/mini-collector-*.json を `gcloud monitoring policies create` で作る
+# 通知先は既存の収集エラー通知と同じものを使う(指定しないと誰にも届かない)
+CH=$(gcloud monitoring policies list --project=carewell-automation \
+  --filter="displayName='carewell-file-collector エラー検知'" --format='value(notificationChannels[0])')
+for f in scripts/monitoring/mini-collector-*.json; do
+  gcloud monitoring policies create --project=carewell-automation \
+    --policy-from-file="$f" --notification-channels="$CH"
+done
 ```
 
 生存の通知は、一度でも記録が届いた後の途絶を検知する。
@@ -62,11 +79,17 @@ gcloud logging read 'logName="projects/carewell-automation/logs/carewell-mini-re
 急いで止めたいとき: `echo manual > ~/work/HALT`(実行中の1周は、ファイルを置いた後も終わりまで続く)。
 すぐに止める場合は、管理者で `sudo bash install_daemon.sh --uninstall`。
 
-時間切れ(`TIMEOUT`)の後は突合する。提出記録シートの欠落は `scripts/fix_missing_sheet_records.py` を参照。
+失敗が続くジョブが1件あると、周回のたびに通知が届く。並びが続く3件が失敗すると全体が止まる
+(ダウンロードできない提出が1件でもあるジョブは失敗になる)。
+
+時間切れ(`TIMEOUT`)や、実行中の中断(定期実行の解除・再登録・再起動・403の停止)の後は突合する。
+記録の後、提出記録シートへの追記の前に切れると、行が欠けたまま次回は登録済みとして省略される。提出記録シートの欠落は `scripts/fix_missing_sheet_records.py` を参照。
 
 ## 5. コードの更新
 
-自動では届かない。管理元の端末(同じ LAN)から反映する。
+自動では届かない。管理元の端末(同じ LAN)から反映する。実行中の周回と混ざらないように、先に
+`echo manual > ~/work/HALT` で止め、実行中のジョブが終わってから反映して `rm ~/work/HALT` する。
+`requirements.txt` を変えた場合は `VIRTUAL_ENV=~/venv ~/.local/bin/uv pip install -r app/requirements.txt`。
 
 ```bash
 git push -f <専用ユーザー>@<常時稼働機>:app main:refs/heads/collector-run
@@ -76,7 +99,8 @@ ssh <専用ユーザー>@<常時稼働機> 'cd app && git switch -C main collect
 ## 6. 再起動・保守
 
 - 突然の再起動(停電など)は、本体で FileVault を解錠するまで止まる
-- ブラウザの入れ直し: `~/browser` を削除して `setup_user.sh` を再実行する
+- ブラウザの入れ直し: 先に定期実行を外し、`~/browser` を削除して `setup_user.sh` を再実行し、登録し直す。
+  `setup_user.sh` は専用ユーザーの `authorized_keys` を実行者のもので上書きする
 - 鍵が漏れた可能性があるとき: GCP で鍵を削除し、定期実行を外す
 
 ## 7. 緊急時に別の端末で回す(未試験)

@@ -34,10 +34,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from config.classes import KNOWN_CLASSES  # noqa: E402
-from scripts.check_collection_status import (  # noqa: E402
-    OUTCOME_NOT_FOUND,
-    job_name,
-)
+from scripts.check_collection_status import OUTCOME_NOT_FOUND, job_name  # noqa: E402
 from scripts.hide_sensitive_sheets import TASK_TAB_NAMES, classes_for_task  # noqa: E402
 
 PROJECT = "carewell-automation"

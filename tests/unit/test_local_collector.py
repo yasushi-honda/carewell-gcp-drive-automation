@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, "src")
 
+from playwright_automation import PlaywrightAutomationEngine  # noqa: E402
 from scripts import check_collection_status as status  # noqa: E402
 from scripts.local_collector import run_cycle, run_job  # noqa: E402
 
@@ -471,6 +472,7 @@ class TestStopIsDurable:
         )
         assert result["status"] == "forbidden"
         assert time.monotonic() - started < 20
+        assert (tmp_path / "HALT").read_text(encoding="utf-8") == "portal_forbidden"
 
 
 def test_retried_sheet_error_is_not_counted():
@@ -536,3 +538,41 @@ class TestRunChild:
         )
         assert result["status"] == "failed"
         assert result["outcome"] == "NO_RESULT"
+
+
+@pytest.mark.parametrize(
+    "url,resource_type,flagged",
+    [
+        ("https://jaccw-carewel.study.jp/course/list.aspx", "document", True),
+        ("https://jaccw-carewel.study.jp/api", "xhr", True),
+        ("https://third-party.example/api", "xhr", False),
+        ("https://jaccw-carewel.study.jp/logo.png", "image", False),
+    ],
+)
+def test_portal_403_reaches_the_flag(tmp_path, url, resource_type, flagged):
+    """収集コードの警告の文面が変わると自動停止が効かなくなるため、通しで確かめる。"""
+    handler = run_job._ForbiddenFlag(tmp_path / "flag")
+    engine_logger = logging.getLogger("playwright_automation")
+    engine_logger.addHandler(handler)
+    try:
+        response = MagicMock(status=403, url=url)
+        response.request.resource_type = resource_type
+        PlaywrightAutomationEngine("テスト №03", "課題②")._warn_if_forbidden(response)
+    finally:
+        engine_logger.removeHandler(handler)
+    assert (tmp_path / "flag").exists() is flagged
+
+
+def test_child_receives_the_environment(tmp_path):
+    code = (
+        "import json,os,sys,pathlib;"
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps("
+        "{'status': os.environ['CAREWELL_BROWSER_SANDBOX']}))"
+    )
+    result = run_cycle.run_child(
+        [sys.executable, "-c", code, "{tmp}/result.json"],
+        tmp_path,
+        timeout=30,
+        env=run_cycle.CHILD_ENV,
+    )
+    assert result == {"status": "1"}

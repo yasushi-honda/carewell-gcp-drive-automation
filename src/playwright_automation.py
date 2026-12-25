@@ -308,10 +308,12 @@ class PlaywrightAutomationEngine:
 
     def _warn_if_forbidden(self, response) -> None:
         """ログイン後を含め、画面の読み込みが403になったら記録する(拒否の検知用)。"""
-        if response.status == 403 and response.request.resource_type in (
-            "document",
-            "xhr",
-            "fetch",
+        if (
+            response.status == 403
+            and response.request.resource_type in ("document", "xhr", "fetch")
+            # 画面に埋め込まれた外部の通信の403で、収集全体を止めない
+            and urlsplit(response.url).hostname
+            == urlsplit(CarewellSelectors.BASE_URL).hostname
         ):
             self.logger.warning(
                 f"Portal returned HTTP 403: {_redact_url(response.url)}"
