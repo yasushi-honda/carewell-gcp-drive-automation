@@ -290,9 +290,24 @@ def _scheduler_still_paused(job: dict) -> bool:
         return False
 
 
+# setup_user.sh がホームに入れる Chrome for Testing と、ここに置くSAの鍵
+BROWSER_IN_HOME = (
+    "browser/chrome-mac-arm64/Google Chrome for Testing.app/"
+    "Contents/MacOS/Google Chrome for Testing"
+)
+KEY_IN_HOME = ".config/carewell/sa.json"
+
+
 def child_env(home: Path) -> dict:
-    """子プロセスの環境変数。ブラウザは setup_user.sh がホームに入れたものを使う。"""
-    return {**CHILD_ENV, "PLAYWRIGHT_BROWSERS_PATH": str(home / "browsers")}
+    """ホームに置いたブラウザと鍵を指す環境変数を足す。"""
+    env = dict(CHILD_ENV)
+    for name, relative in (
+        ("CAREWELL_BROWSER_PATH", BROWSER_IN_HOME),
+        ("GOOGLE_APPLICATION_CREDENTIALS", KEY_IN_HOME),
+    ):
+        if (home / relative).exists():
+            env[name] = str(home / relative)
+    return env
 
 
 def _exit_on_signal(signum, frame):
@@ -307,6 +322,8 @@ def main() -> int:
     # 停止の指示でも、子プロセスを片付けてから終了する
     signal.signal(signal.SIGTERM, _exit_on_signal)
     signal.signal(signal.SIGHUP, _exit_on_signal)
+    # 親もSchedulerの参照とログ送信で、同じ鍵を使う
+    os.environ.update(child_env(Path.home()))
 
     import google.cloud.logging
 

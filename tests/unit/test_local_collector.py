@@ -291,9 +291,16 @@ class TestStopRules:
                 assert first and not second
 
 
-def test_child_uses_the_browser_installed_in_home(tmp_path):
+def test_child_uses_the_browser_and_key_in_home(tmp_path):
+    assert "CAREWELL_BROWSER_PATH" not in run_cycle.child_env(tmp_path)
+    for relative in (run_cycle.BROWSER_IN_HOME, run_cycle.KEY_IN_HOME):
+        (tmp_path / relative).parent.mkdir(parents=True)
+        (tmp_path / relative).touch()
     env = run_cycle.child_env(tmp_path)
-    assert env["PLAYWRIGHT_BROWSERS_PATH"] == str(tmp_path / "browsers")
+    assert env["CAREWELL_BROWSER_PATH"] == str(tmp_path / run_cycle.BROWSER_IN_HOME)
+    assert env["GOOGLE_APPLICATION_CREDENTIALS"] == str(
+        tmp_path / run_cycle.KEY_IN_HOME
+    )
     assert env["CAREWELL_BROWSER_SANDBOX"] == "1"
 
 

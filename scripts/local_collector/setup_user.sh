@@ -53,14 +53,33 @@ fi
 [[ -d app ]] || git clone -q "$REPO_URL" app
 [[ -x venv/bin/python ]] || uv venv -q --python-preference only-managed --python 3.12 venv
 VIRTUAL_ENV="$HOME_DIR/venv" uv pip install -q -r app/requirements.txt
-PLAYWRIGHT_BROWSERS_PATH="$HOME_DIR/browsers" venv/bin/playwright install chromium
+# Playwright 同梱の Chromium は新しい macOS で起動しないため、Chrome for Testing を入れる
+if [[ ! -d browser/chrome-mac-arm64 ]]; then
+  url=\$(curl -fsS https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json |
+    venv/bin/python -c 'import json,sys
+downloads = json.load(sys.stdin)["channels"]["Stable"]["downloads"]["chrome"]
+print(next(d["url"] for d in downloads if d["platform"] == "mac-arm64"))')
+  case "\$url" in
+    https://storage.googleapis.com/chrome-for-testing-public/*) ;;
+    *) echo "想定外の取得元です" >&2; exit 1 ;;
+  esac
+  mkdir -p browser
+  curl -fsS -o browser/cft.zip "\$url"
+  ditto -x -k browser/cft.zip browser
+  rm browser/cft.zip
+fi
 mkdir -p work/tmp
 chmod 700 work work/tmp
 cat > work/probe.py <<'PY'
 from playwright.sync_api import sync_playwright
 
 with sync_playwright() as p:
-    browser = p.chromium.launch(headless=True, chromium_sandbox=True)
+    browser = p.chromium.launch(
+        headless=True,
+        chromium_sandbox=True,
+        executable_path="$HOME_DIR/browser/chrome-mac-arm64/"
+        "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+    )
     page = browser.new_context().new_page()
     response = page.goto("https://jaccw-carewel.study.jp/?_admin", timeout=60000)
     page.wait_for_timeout(5000)
@@ -87,7 +106,6 @@ cat > "$PROBE_PLIST" <<EOF
     <key>HOME</key><string>$HOME_DIR</string>
     <key>TMPDIR</key><string>$HOME_DIR/work/tmp</string>
     <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
-    <key>PLAYWRIGHT_BROWSERS_PATH</key><string>$HOME_DIR/browsers</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>StandardOutPath</key><string>$HOME_DIR/work/probe.log</string>
