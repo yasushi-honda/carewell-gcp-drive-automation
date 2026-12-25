@@ -125,7 +125,11 @@ def _descendants(pid: int) -> list[int]:
 def _kill_tree(pid: int) -> None:
     """子孫を含めて終了する。ブラウザは別のプロセスグループで起動されるため、
     グループではなく親子関係をたどる。"""
-    for target in [*_descendants(pid), pid]:
+    try:
+        targets = [*_descendants(pid), pid]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        targets = [pid]  # 一覧が取れなくても、直接の子は必ず終了する
+    for target in targets:
         with contextlib.suppress(ProcessLookupError):
             os.kill(target, signal.SIGKILL)
 

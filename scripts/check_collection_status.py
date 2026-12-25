@@ -131,7 +131,8 @@ def apply_local_result(state: str, summary: dict, result: dict | None):
     収集ログの件数が一致していても、その後の保存が時間切れになることがあるため、
     実行全体の結果が ok でなければ ERROR にする。
     """
-    if result is None:
+    # Scheduler側が再開されたジョブは、Cloud Run の結果だけで判定する
+    if result is None or state != "PAUSED":
         return state, summary
     if result.get("status") != "ok":
         summary = {
@@ -140,6 +141,13 @@ def apply_local_result(state: str, summary: dict, result: dict | None):
             "errors": max(summary.get("errors", 0), 1),
         }
     return STATE_MINI, summary
+
+
+def events_for_state(events: list[dict | None], state: str) -> list[dict | None]:
+    """再開されたジョブには、常時稼働機のログを混ぜない。"""
+    if state != "ENABLED":
+        return events
+    return [e for e in events if e and not e.get("local")]
 
 
 def latest_local_results(entries: list[dict]) -> dict[str, dict]:
@@ -395,7 +403,13 @@ def fetch_events(hours: int) -> list[dict | None]:
         raise RuntimeError(
             f"ログが取得上限({LOG_LIMIT}件)に達しました。--hours を短くしてください"
         )
-    return [parse_event(e) for e in entries]
+    events = []
+    for entry in entries:
+        event = parse_event(entry)
+        if event and entry.get("logName", "").endswith(f"/{MINI_LOG_NAME}"):
+            event["local"] = True
+        events.append(event)
+    return events
 
 
 def fetch_local_results(hours: int) -> dict[str, dict]:
@@ -445,7 +459,7 @@ def main() -> int:
     for cn in classes:
         for task in tasks:
             state = states.get(job_name(cn, task), "(ジョブなし)")
-            summary = summarize(events, cn, task, now)
+            summary = summarize(events_for_state(events, state), cn, task, now)
             state, summary = apply_local_result(
                 state, summary, local.get(job_name(cn, task))
             )

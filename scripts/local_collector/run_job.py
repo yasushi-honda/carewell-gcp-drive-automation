@@ -113,7 +113,7 @@ def classify(
     elif (
         http_status == 200
         and errors == 0
-        and outcome in (OUTCOME_OK, OUTCOME_ZERO)
+        and _count_confirmed(outcome, response)
         and not response.get("failed")
     ):
         status = "ok"
@@ -136,6 +136,28 @@ def classify(
         if key in response:
             result[key] = response[key]
     return result
+
+
+def _count_confirmed(outcome: str, response: dict) -> bool:
+    """件数の確認は、収集コードの戻り値で判断する。
+
+    ログの文面はファイル名を含むため、1件以上あるときは戻り値の count_verified が
+    真であることを条件にする。0件は、件数欄が無いのでログの確認メッセージを使う。
+    """
+    if response.get("submissions_found"):
+        return outcome == OUTCOME_OK and response.get("count_verified") is True
+    return outcome == OUTCOME_ZERO
+
+
+def check_firestore_write(db, job: str) -> None:
+    """記録を書けることを確かめる。
+
+    収集コードは書き込みの失敗を記録して続行するため、Driveに保存した後で記録に
+    失敗すると、次の実行で同じファイルを重ねて保存する。
+    """
+    doc = db.collection("collector_probe").document(job)
+    doc.set({"job": job})
+    doc.delete()
 
 
 def check_firestore_read(db, class_name: str, task_id: str) -> None:
@@ -180,13 +202,15 @@ def check_write_access(drive, folder_id: str, spreadsheet_id: str) -> None:
             raise PreflightError(f"権限がありません: {capability}")
 
 
-def _preflight(body: dict) -> None:
+def _preflight(body: dict, job: str) -> None:
     from google.auth import default
     from googleapiclient.discovery import build
 
     from firestore_service import FirestoreService
 
-    check_firestore_read(FirestoreService().db, body["class_name"], body["task_id"])
+    db = FirestoreService().db
+    check_firestore_read(db, body["class_name"], body["task_id"])
+    check_firestore_write(db, job)
     credentials, _ = default(
         scopes=["https://www.googleapis.com/auth/drive.metadata.readonly"]
     )
@@ -218,7 +242,7 @@ def execute(body: dict, class_no: str, labels: dict, flag: Path) -> dict:
 
     try:
         try:
-            _preflight(body)
+            _preflight(body, labels["job"])
         except Exception as e:  # noqa: BLE001 原文は結果に含めない
             logging.getLogger(__name__).error("Preflight failed: %s", e)
             return {

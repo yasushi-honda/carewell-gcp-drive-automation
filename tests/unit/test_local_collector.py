@@ -309,6 +309,31 @@ def test_not_found_is_retried_once_before_it_counts(tmp_path):
     assert next(results, None) is None
 
 
+def test_count_marker_in_a_file_name_does_not_verify():
+    response = {"status": "success", "submissions_found": 6, "failed": 0}
+    lines = [START, PREFIX + "Download link: Count verification passed: 6/6.docx"]
+    assert _classify(lines, response)["status"] == "failed"
+
+
+def test_write_probe_failure_propagates():
+    db = MagicMock()
+    db.collection.return_value.document.return_value.set.side_effect = PermissionError
+    with pytest.raises(PermissionError):
+        run_job.check_firestore_write(db, "job")
+
+
+def test_child_is_killed_even_if_process_listing_fails(tmp_path, monkeypatch):
+    def broken(pid):
+        raise OSError("ps unavailable")
+
+    monkeypatch.setattr(run_cycle, "_descendants", broken)
+    code = "import sys,time,pathlib;pathlib.Path(sys.argv[1]).touch();time.sleep(60)"
+    result = run_cycle.run_child(
+        [sys.executable, "-c", code, "{tmp}/forbidden"], tmp_path, timeout=30
+    )
+    assert result["status"] == "forbidden"
+
+
 class TestStatusScript:
     OK = {"outcome": "OK", "errors": 0}
 
@@ -323,6 +348,14 @@ class TestStatusScript:
         state, summary = status.apply_local_result("PAUSED", self.OK, {"status": "ok"})
         assert state == status.STATE_MINI
         assert status.exit_code([(state, summary)]) == 0
+
+    def test_resumed_job_ignores_local_results_and_logs(self):
+        assert status.apply_local_result("ENABLED", self.OK, {"status": "ok"}) == (
+            "ENABLED",
+            self.OK,
+        )
+        events = [{"local": True}, {"kind": "start"}, None]
+        assert status.events_for_state(events, "ENABLED") == [{"kind": "start"}]
 
     def test_job_without_local_result_keeps_its_state(self):
         assert status.apply_local_result("PAUSED", self.OK, None) == ("PAUSED", self.OK)
