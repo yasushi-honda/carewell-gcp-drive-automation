@@ -1,0 +1,23 @@
+{
+  "displayName": "carewell 収集(常時稼働機)の失敗・停止",
+  "documentation": {
+    "subject": "⚠️【carewell】常時稼働機の収集が失敗または停止しました",
+    "content": "常時稼働機の収集で、ジョブの失敗または自動停止が記録されました。手順は docs/local-collector-runbook.md を参照してください。\n\n元の記録は件数と状態だけで、受講者の氏名は含みません。",
+    "mimeType": "text/markdown"
+  },
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "mini collector failure",
+      "conditionMatchedLog": {
+        "filter": "logName=\"projects/carewell-automation/logs/carewell-mini-result\" AND severity>=ERROR"
+      }
+    }
+  ],
+  "alertStrategy": {
+    "notificationRateLimit": {
+      "period": "1800s"
+    },
+    "autoClose": "1800s"
+  }
+}

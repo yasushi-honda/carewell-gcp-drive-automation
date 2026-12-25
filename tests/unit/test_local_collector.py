@@ -1,0 +1,578 @@
+"""常時稼働機で収集を動かすランナー(scripts/local_collector)のテスト。"""
+
+import base64
+import json
+import logging
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from unittest.mock import MagicMock
+
+import pytest
+
+sys.path.insert(0, "src")
+
+from playwright_automation import PlaywrightAutomationEngine  # noqa: E402
+from scripts import check_collection_status as status  # noqa: E402
+from scripts.local_collector import run_cycle, run_job  # noqa: E402
+
+CLASS_03 = "令和8年度 デジタル中核人材養成研修 №03"
+PREFIX = (
+    "2026-12-25 00:00:00,000 - playwright_automation - INFO - [carewell-№03-課題②] "
+)
+MAIN = "2026-12-25 00:00:00,000 - main - "
+
+
+def _entries(*lines):
+    ts = datetime(2026, 12, 25, tzinfo=timezone.utc)
+    return [
+        {
+            "textPayload": line,
+            "timestamp": ts.replace(second=i).isoformat().replace("+00:00", "Z"),
+        }
+        for i, line in enumerate(lines)
+    ]
+
+
+START = MAIN + f"INFO - Starting file collection for class={CLASS_03}, task_id=課題②"
+OK_RESPONSE = {
+    "status": "success",
+    "submissions_found": 6,
+    "processed": 2,
+    "skipped": 4,
+    "failed": 0,
+    "count_verified": True,
+}
+
+
+def _classify(lines, response=OK_RESPONSE, http_status=200):
+    return run_job.classify(_entries(*lines), "03", "課題②", http_status, response)
+
+
+class TestClassify:
+    def test_verified_count_without_errors_is_ok(self):
+        result = _classify([START, PREFIX + "✓ Count verification passed: 6/6"])
+        assert result["status"] == "ok"
+        assert result["processed"] == 2
+
+    def test_confirmed_zero_is_ok(self):
+        response = {"status": "success", "submissions_found": 0, "failed": 0}
+        result = _classify([START, PREFIX + "提出されたレポートはありません"], response)
+        assert result["status"] == "ok"
+
+    def test_zero_response_without_confirmation_is_not_ok(self):
+        response = {"status": "success", "submissions_found": 0, "failed": 0}
+        assert _classify([START], response)["status"] == "failed"
+
+    def test_swallowed_extraction_error_is_not_ok_even_with_http_200(self):
+        lines = [
+            START,
+            PREFIX.replace("INFO", "ERROR") + "Error extracting submissions",
+        ]
+        assert _classify(lines)["status"] == "failed"
+
+    def test_sheets_sync_failure_without_class_prefix_is_not_ok(self):
+        lines = [
+            START,
+            PREFIX + "✓ Count verification passed: 6/6",
+            MAIN + "ERROR - SHEETS_SYNC_FAILED: 氏名テスト (N0000000) - a.docx",
+        ]
+        assert _classify(lines)["status"] == "failed"
+
+    def test_task_not_found_is_not_ok(self):
+        response = {"status": "success", "submissions_found": 0, "failed": 0}
+        lines = [START, PREFIX + "Task not found (likely not yet created): 課題②"]
+        assert _classify(lines, response)["status"] == "failed"
+
+    def test_count_mismatch_is_not_ok(self):
+        lines = [START, PREFIX + "Extracted 5 submissions but UI shows 6"]
+        assert _classify(lines)["status"] == "failed"
+
+    @pytest.mark.parametrize(
+        "detail",
+        ["status=403 title='x'", "status=200 title='403 Forbidden'"],
+    )
+    def test_login_refusal_is_forbidden(self, detail):
+        lines = [
+            START,
+            MAIN
+            + f"ERROR - Error during execution: ログイン欄が見つかりません。{detail} url=x",
+        ]
+        result = _classify(lines, {"status": "error"}, 500)
+        assert result["status"] == "forbidden"
+
+    def test_403_after_login_is_forbidden(self):
+        lines = [
+            START,
+            PREFIX.replace("INFO", "WARNING") + "Portal returned HTTP 403: https://x/",
+        ]
+        assert _classify(lines)["status"] == "forbidden"
+
+    def test_maintenance_page_is_distinguished(self):
+        lines = [
+            START,
+            MAIN
+            + "ERROR - Error during execution: ログイン欄が見つかりません。title='メンテナンスページ'",
+        ]
+        assert _classify(lines, {"status": "error"}, 500)["status"] == "maintenance"
+
+    def test_403_in_a_student_file_name_is_not_forbidden(self):
+        lines = [
+            START,
+            MAIN + "INFO - Downloading: 403 Forbidden.docx",
+            PREFIX + "✓ Count verification passed: 6/6",
+        ]
+        assert _classify(lines)["status"] == "ok"
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            MAIN + "ERROR - Failed to download 403 Forbidden status=403 .docx: boom",
+            MAIN + "ERROR - Failed to download title='403 Forbidden'.docx: boom",
+            PREFIX.replace("INFO", "WARNING")
+            + "Retry Portal returned HTTP 403: a.docx",
+            MAIN + "ERROR - Failed: title='メンテナンスページ'.docx",
+        ],
+    )
+    def test_file_names_cannot_stop_the_collector(self, line):
+        assert _classify([START, line])["status"] in ("ok", "failed")
+
+    def test_result_contains_no_log_text(self):
+        lines = [START, MAIN + "ERROR - Failed to download 氏名テスト.docx: boom"]
+        assert "氏名テスト" not in json.dumps(_classify(lines), ensure_ascii=False)
+
+
+class TestPreflight:
+    def _db(self, docs):
+        db = MagicMock()
+        files = (
+            db.collection.return_value.document.return_value.collection.return_value
+        ).document.return_value.collection.return_value
+        files.limit.return_value.get.return_value = docs
+        return db, files
+
+    def test_read_error_propagates(self):
+        db, files = self._db([])
+        files.limit.return_value.get.side_effect = PermissionError("denied")
+        with pytest.raises(PermissionError):
+            run_job.check_firestore_read(db, CLASS_03, "課題②")
+
+    def test_existing_record_must_be_found_by_duplicate_query(self):
+        doc = MagicMock()
+        doc.to_dict.return_value = {"student_id": "N1", "submit_date": "d"}
+        db, files = self._db([doc])
+        query = files.where.return_value.where.return_value.limit.return_value
+        query.get.return_value = []
+        with pytest.raises(run_job.PreflightError):
+            run_job.check_firestore_read(db, CLASS_03, "課題②")
+
+    def test_empty_collection_passes(self):
+        db, _ = self._db([])
+        run_job.check_firestore_read(db, CLASS_03, "課題②")
+
+    @pytest.mark.parametrize("folder_ok,sheet_ok", [(False, True), (True, False)])
+    def test_missing_write_access_stops_before_portal(self, folder_ok, sheet_ok):
+        drive = MagicMock()
+        drive.files.return_value.get.return_value.execute.side_effect = [
+            {"capabilities": {"canAddChildren": folder_ok}},
+            {"capabilities": {"canEdit": sheet_ok}},
+        ]
+        with pytest.raises(run_job.PreflightError):
+            run_job.check_write_access(drive, "folder", "sheet")
+
+
+def _job(name, class_name, task_id, state="PAUSED"):
+    body = {
+        "class_name": class_name,
+        "task_id": task_id,
+        "task_pattern": task_id,
+        "drive_folder_id": "f",
+        "spreadsheet_id": "s",
+    }
+    return {
+        "name": f"projects/p/locations/l/jobs/{name}",
+        "state": state,
+        "httpTarget": {
+            "body": base64.b64encode(json.dumps(body).encode("utf-8")).decode()
+        },
+    }
+
+
+def _all_jobs():
+    jobs = []
+    for name, class_name, task_id in run_cycle.expected_jobs():
+        jobs.append(_job(name, class_name, task_id))
+    return jobs
+
+
+class TestSelectJobs:
+    def test_nineteen_jobs_without_class10_task1(self):
+        names = [j["name"] for j in run_cycle.select_jobs(_all_jobs())]
+        assert len(names) == 19
+        assert "carewell-class10-task01" not in names
+        assert "carewell-class10-task02" in names
+
+    def test_body_without_base64_padding_is_accepted(self):
+        jobs = _all_jobs()
+        for job in jobs:
+            job["httpTarget"]["body"] = job["httpTarget"]["body"].rstrip("=")
+        assert len(run_cycle.select_jobs(jobs)) == 19
+
+    def test_enabled_job_is_refused_to_avoid_double_run(self):
+        jobs = _all_jobs()
+        jobs[0]["state"] = "ENABLED"
+        with pytest.raises(run_cycle.ConfigError):
+            run_cycle.select_jobs(jobs)
+
+    def test_body_for_another_class_is_refused(self):
+        jobs = _all_jobs()
+        jobs[0] = _job("carewell-class01-task01", CLASS_03, "課題①")
+        with pytest.raises(run_cycle.ConfigError):
+            run_cycle.select_jobs(jobs)
+
+    def test_missing_job_is_refused(self):
+        with pytest.raises(run_cycle.ConfigError):
+            run_cycle.select_jobs(_all_jobs()[1:])
+
+
+def _runner(statuses):
+    seq = iter(statuses)
+    calls = []
+
+    def run(job, work_dir):
+        calls.append(job["name"])
+        return {"status": next(seq)}
+
+    return run, calls
+
+
+def _cycle(tmp_path, statuses):
+    events = []
+    run, calls = _runner(statuses)
+    jobs = run_cycle.select_jobs(_all_jobs())
+    run_cycle.run_cycle(jobs, tmp_path, run, events.append)
+    return calls, events
+
+
+class TestStopRules:
+    def test_all_ok_runs_every_job_and_reports_alive(self, tmp_path):
+        calls, events = _cycle(tmp_path, ["ok"] * 19)
+        assert len(calls) == 19
+        assert sum(e["event"] == "result" for e in events) == 19
+        assert sum(e["event"] == "alive" for e in events) == 20
+
+    def test_forbidden_stops_at_once_and_stays_stopped(self, tmp_path):
+        calls, _ = _cycle(tmp_path, ["forbidden"])
+        assert len(calls) == 1
+        assert (tmp_path / "HALT").exists()
+        calls, events = _cycle(tmp_path, [])
+        assert calls == []
+        assert [e["event"] for e in events] == ["alive", "halted"]
+
+    def test_three_consecutive_failures_halt_across_cycles(self, tmp_path):
+        calls, _ = _cycle(tmp_path, ["failed", "failed", "maintenance"])
+        assert len(calls) == 3 and not (tmp_path / "HALT").exists()
+        calls, _ = _cycle(tmp_path, ["failed"])
+        assert len(calls) == 1
+        assert (tmp_path / "HALT").exists()
+
+    def test_success_resets_the_failure_count(self, tmp_path):
+        _cycle(tmp_path, ["failed", "failed", "ok"] + ["ok"] * 16)
+        assert not (tmp_path / "HALT").exists()
+
+    def test_maintenance_ends_the_cycle_without_halting(self, tmp_path):
+        calls, _ = _cycle(tmp_path, ["maintenance"])
+        assert len(calls) == 1
+        assert not (tmp_path / "HALT").exists()
+
+    def test_second_runner_does_nothing(self, tmp_path):
+        with run_cycle.exclusive_lock(tmp_path) as first:
+            with run_cycle.exclusive_lock(tmp_path) as second:
+                assert first and not second
+
+
+def test_not_found_is_retried_once_before_it_counts(tmp_path):
+    results = iter(
+        [{"status": "failed", "outcome": "NOT_FOUND"}, {"status": "ok"}]
+        + [{"status": "ok"}] * 18
+    )
+    events = []
+    run_cycle.run_cycle(
+        run_cycle.select_jobs(_all_jobs()),
+        tmp_path,
+        lambda job, work_dir: next(results),
+        events.append,
+    )
+    assert sum(e["event"] == "retry" for e in events) == 1
+    assert [e["status"] for e in events if e["event"] == "result"] == ["ok"] * 19
+    assert next(results, None) is None
+
+
+def test_count_marker_in_a_file_name_does_not_verify():
+    response = {"status": "success", "submissions_found": 6, "failed": 0}
+    lines = [START, PREFIX + "Download link: Count verification passed: 6/6.docx"]
+    assert _classify(lines, response)["status"] == "failed"
+
+
+def test_write_probe_failure_propagates():
+    db = MagicMock()
+    db.collection.return_value.document.return_value.set.side_effect = PermissionError
+    with pytest.raises(PermissionError):
+        run_job.check_firestore_write(db, "job")
+
+
+def test_child_is_killed_even_if_process_listing_fails(tmp_path, monkeypatch):
+    def broken(pid):
+        raise OSError("ps unavailable")
+
+    monkeypatch.setattr(run_cycle, "_descendants", broken)
+    code = "import sys,time,pathlib;pathlib.Path(sys.argv[1]).touch();time.sleep(60)"
+    result = run_cycle.run_child(
+        [sys.executable, "-c", code, "{tmp}/forbidden"], tmp_path, timeout=30
+    )
+    assert result["status"] == "forbidden"
+
+
+def test_stopped_states_are_alerted():
+    for event in ("halted", "aborted", "crashed"):
+        assert run_cycle.severity_of({"event": event}) == "ERROR"
+    assert run_cycle.severity_of({"event": "alive"}) == "INFO"
+    assert run_cycle.severity_of({"event": "result", "status": "failed"}) == "ERROR"
+
+
+def test_outer_failure_is_reported():
+    events = []
+
+    def work():
+        raise OSError("disk full")
+
+    with pytest.raises(OSError):
+        run_cycle.guarded(work, events.append)
+    assert events == [{"event": "crashed", "error_type": "OSError"}]
+
+
+def test_leftover_403_flag_halts(tmp_path):
+    (tmp_path / "tmp" / "x").mkdir(parents=True)
+    (tmp_path / "tmp" / "x" / "forbidden").touch()
+    run_cycle._halt_if_flagged(tmp_path)
+    assert (tmp_path / "HALT").exists()
+
+
+def test_halt_placed_during_a_cycle_is_honoured(tmp_path):
+    calls = []
+
+    def run(job, work_dir):
+        calls.append(job["name"])
+        (work_dir / "HALT").write_text("manual", encoding="utf-8")
+        return {"status": "ok"}
+
+    run_cycle.run_cycle(
+        run_cycle.select_jobs(_all_jobs()), tmp_path, run, lambda e: None
+    )
+    assert len(calls) == 1
+
+
+class TestStatusScript:
+    OK = {"outcome": "OK", "errors": 0}
+
+    def test_local_failure_overrides_a_verified_count(self):
+        state, summary = status.apply_local_result(
+            "PAUSED", self.OK, {"status": "failed", "outcome": "TIMEOUT"}
+        )
+        assert state == status.STATE_MINI
+        assert status.exit_code([(state, summary)]) == 1
+
+    def test_local_success_is_evaluated_and_passes(self):
+        state, summary = status.apply_local_result("PAUSED", self.OK, {"status": "ok"})
+        assert state == status.STATE_MINI
+        assert status.exit_code([(state, summary)]) == 0
+
+    def test_resumed_job_ignores_local_results_and_logs(self):
+        assert status.apply_local_result("ENABLED", self.OK, {"status": "ok"}) == (
+            "ENABLED",
+            self.OK,
+        )
+        events = [{"local": True}, {"kind": "start"}, None]
+        assert status.events_for_state(events, "ENABLED") == [{"kind": "start"}]
+
+    @staticmethod
+    def _events(*names):
+        return [
+            {"timestamp": f"2026-12-26T00:00:0{i}Z", "jsonPayload": {"event": n}}
+            for i, n in enumerate(names)
+        ]
+
+    def test_stopped_or_silent_collector_is_a_problem(self):
+        assert status.local_problem(self._events("result", "halted"), ["MINI"])
+        assert status.local_problem([], ["PAUSED"])
+        assert not status.local_problem(self._events("halted", "result"), ["MINI"])
+        assert not status.local_problem([], ["ENABLED"])
+
+    def test_job_without_local_result_keeps_its_state(self):
+        assert status.apply_local_result("PAUSED", self.OK, None) == ("PAUSED", self.OK)
+
+    def test_latest_result_per_job_wins(self):
+        def entry(second, result_status):
+            return {
+                "timestamp": f"2026-12-26T00:00:0{second}Z",
+                "jsonPayload": {"event": "result", "job": "j", "status": result_status},
+            }
+
+        entries = [entry(2, "ok"), entry(1, "failed")]
+        assert status.latest_local_results(entries)["j"]["status"] == "ok"
+
+
+def test_child_uses_the_browser_and_key_in_home(tmp_path):
+    assert "CAREWELL_BROWSER_PATH" not in run_cycle.child_env(tmp_path)
+    for relative in (run_cycle.BROWSER_IN_HOME, run_cycle.KEY_IN_HOME):
+        (tmp_path / relative).parent.mkdir(parents=True)
+        (tmp_path / relative).touch()
+    env = run_cycle.child_env(tmp_path)
+    assert env["CAREWELL_BROWSER_PATH"] == str(tmp_path / run_cycle.BROWSER_IN_HOME)
+    assert env["GOOGLE_APPLICATION_CREDENTIALS"] == str(
+        tmp_path / run_cycle.KEY_IN_HOME
+    )
+    assert env["CAREWELL_BROWSER_SANDBOX"] == "1"
+
+
+class TestStopIsDurable:
+    def test_halt_is_saved_even_if_reporting_fails(self, tmp_path):
+        def broken(event):
+            raise ConnectionError("logging down")
+
+        run, calls = _runner(["forbidden"])
+        run_cycle.run_cycle(run_cycle.select_jobs(_all_jobs()), tmp_path, run, broken)
+        assert len(calls) == 1
+        assert (tmp_path / "HALT").exists()
+
+    def test_resumed_scheduler_job_stops_the_cycle(self, tmp_path):
+        run, calls = _runner(["ok", "ok"])
+        answers = iter([True, False])
+        events = []
+        run_cycle.run_cycle(
+            run_cycle.select_jobs(_all_jobs()),
+            tmp_path,
+            run,
+            events.append,
+            lambda job: next(answers),
+        )
+        assert len(calls) == 1
+        assert events[-1] == {"event": "aborted", "reason": "scheduler_changed"}
+
+    def test_403_flag_stops_the_child_without_waiting(self, tmp_path):
+        code = (
+            "import sys,time,pathlib;"
+            "pathlib.Path(sys.argv[1]).touch();time.sleep(60)"
+        )
+        started = time.monotonic()
+        result = run_cycle.run_child(
+            [sys.executable, "-c", code, "{tmp}/forbidden"], tmp_path, timeout=30
+        )
+        assert result["status"] == "forbidden"
+        assert time.monotonic() - started < 20
+        assert (tmp_path / "HALT").read_text(encoding="utf-8") == "portal_forbidden"
+
+
+def test_retried_sheet_error_is_not_counted():
+    lines = [
+        START,
+        MAIN.replace("main", "sheets_service")
+        + "ERROR - Error appending record to spreadsheet: 503",
+        PREFIX + "✓ Count verification passed: 6/6",
+    ]
+    assert _classify(lines)["status"] == "ok"
+
+
+def test_portal_403_warning_creates_flag(tmp_path):
+    handler = run_job._ForbiddenFlag(tmp_path / "flag")
+    record = logging.LogRecord(
+        "playwright_automation",
+        logging.WARNING,
+        __file__,
+        1,
+        "[carewell-№03-課題②] Portal returned HTTP 403: https://x/",
+        None,
+        None,
+    )
+    handler.handle(record)
+    assert (tmp_path / "flag").exists()
+
+
+def test_browser_sandbox_is_enabled_for_child_processes():
+    assert run_cycle.CHILD_ENV["CAREWELL_BROWSER_SANDBOX"] == "1"
+
+
+class TestRunChild:
+    def test_timeout_kills_grandchildren_and_removes_tmp(self, tmp_path):
+        pid_file = tmp_path / "grandchild.pid"
+        code = (
+            "import subprocess,sys,time;"
+            "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],"
+            "start_new_session=True);"
+            f"open({str(pid_file)!r},'w').write(str(p.pid));"
+            "time.sleep(60)"
+        )
+        result = run_cycle.run_child(
+            [sys.executable, "-c", code], tmp_path / "work", timeout=2
+        )
+        assert result["status"] == "failed"
+        assert result["outcome"] == "TIMEOUT"
+        pid = int(pid_file.read_text())
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        state = subprocess.run(
+            ["ps", "-o", "state=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+        assert state in ("", "Z")
+        assert list((tmp_path / "work" / "tmp").iterdir()) == []
+
+    def test_child_without_result_is_failed(self, tmp_path):
+        result = run_cycle.run_child(
+            [sys.executable, "-c", "pass"], tmp_path, timeout=30
+        )
+        assert result["status"] == "failed"
+        assert result["outcome"] == "NO_RESULT"
+
+
+@pytest.mark.parametrize(
+    "url,resource_type,flagged",
+    [
+        ("https://jaccw-carewel.study.jp/course/list.aspx", "document", True),
+        ("https://jaccw-carewel.study.jp/api", "xhr", True),
+        ("https://third-party.example/api", "xhr", False),
+        ("https://jaccw-carewel.study.jp/logo.png", "image", False),
+    ],
+)
+def test_portal_403_reaches_the_flag(tmp_path, url, resource_type, flagged):
+    """収集コードの警告の文面が変わると自動停止が効かなくなるため、通しで確かめる。"""
+    handler = run_job._ForbiddenFlag(tmp_path / "flag")
+    engine_logger = logging.getLogger("playwright_automation")
+    engine_logger.addHandler(handler)
+    try:
+        response = MagicMock(status=403, url=url)
+        response.request.resource_type = resource_type
+        PlaywrightAutomationEngine("テスト №03", "課題②")._warn_if_forbidden(response)
+    finally:
+        engine_logger.removeHandler(handler)
+    assert (tmp_path / "flag").exists() is flagged
+
+
+def test_child_receives_the_environment(tmp_path):
+    code = (
+        "import json,os,sys,pathlib;"
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps("
+        "{'status': os.environ['CAREWELL_BROWSER_SANDBOX']}))"
+    )
+    result = run_cycle.run_child(
+        [sys.executable, "-c", code, "{tmp}/result.json"],
+        tmp_path,
+        timeout=30,
+        env=run_cycle.CHILD_ENV,
+    )
+    assert result == {"status": "1"}

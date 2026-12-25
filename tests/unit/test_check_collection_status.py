@@ -504,6 +504,7 @@ class TestMainWiring:
         monkeypatch.setattr(sys, "argv", ["check_collection_status.py", *argv])
         monkeypatch.setattr(c, "fetch_job_states", lambda: states)
         monkeypatch.setattr(c, "fetch_events", lambda hours: events)
+        monkeypatch.setattr(c, "fetch_local_entries", lambda hours: [])
         code = c.main()
         return code, capsys.readouterr().out
 

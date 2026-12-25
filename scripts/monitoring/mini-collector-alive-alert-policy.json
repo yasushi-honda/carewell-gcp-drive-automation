@@ -1,0 +1,31 @@
+{
+  "displayName": "carewell 収集(常時稼働機)の生存記録なし",
+  "documentation": {
+    "subject": "⚠️【carewell】常時稼働機からの記録が90分ありません",
+    "content": "停電・再起動後の未解錠・ネットワーク切断・定期実行の停止が考えられます。手順は docs/local-collector-runbook.md を参照してください。",
+    "mimeType": "text/markdown"
+  },
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "no alive event for 90 minutes",
+      "conditionAbsent": {
+        "filter": "metric.type=\"logging.googleapis.com/user/carewell_mini_alive_count\" AND resource.type=\"global\"",
+        "duration": "5400s",
+        "aggregations": [
+          {
+            "alignmentPeriod": "600s",
+            "perSeriesAligner": "ALIGN_DELTA",
+            "crossSeriesReducer": "REDUCE_SUM"
+          }
+        ],
+        "trigger": {
+          "count": 1
+        }
+      }
+    }
+  ],
+  "alertStrategy": {
+    "autoClose": "1800s"
+  }
+}

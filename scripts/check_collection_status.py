@@ -22,7 +22,8 @@
 終了コード: 0=問題なし / 1=ENABLEDのジョブに「中断・不一致・確認不能・ERROR」がある、または
 ENABLEDなのに期間内に実行が無い・ジョブが無い、または帰属不明のERRORがある（--strict-not-found
 指定時は「課題が見つからない」も） / 2=ログやジョブ一覧を取得できなかった、またはログが取得上限に達した
-PAUSEDのジョブの結果は終了コードに影響しない。ジョブを再開した直後は、次の実行まで「実行なし」で1になる
+PAUSEDのジョブの結果は終了コードに影響しない(常時稼働機が実行しているジョブは「MINI」と表示して
+判定する。常時稼働機が停止中・期間内に結果が無い場合も終了コード1)。ジョブを再開した直後は、次の実行まで「実行なし」で1になる
 
 ERRORは、重大度(収集コードのテキストログでは空になる)ではなく、整形済みの本文の
 「 - ERROR - 」で判定する。2つの実行(手動と定期)が重なった可能性があるときは、その旨を付記する。
@@ -52,6 +53,12 @@ from scripts.hide_sensitive_sheets import TARGET_CLASSES, TASK_TAB_NAMES  # noqa
 PROJECT = "carewell-automation"
 REGION = "asia-northeast1"
 SERVICE = "carewell-file-collector"
+# 常時稼働機で収集したときのログ名(scripts/local_collector/run_job.py の LOG_NAME)
+MINI_LOG_NAME = "carewell-mini-collector"
+# 周回の実行結果(scripts/local_collector/run_cycle.py の EVENT_LOG_NAME)
+MINI_RESULT_LOG_NAME = "carewell-mini-result"
+# 常時稼働機が実行するジョブの状態(Scheduler側は停止中でも、結果を判定する)
+STATE_MINI = "MINI"
 LOG_LIMIT = 2000
 # 結果が未確定でも、最後のログがこの秒数より新しければ「実行中」とみなす(中断とは断定しない)。
 # Cloud Runのリクエストのタイムアウト(3000秒)に余裕を足した値。大きな課題はリンク取得だけで
@@ -117,6 +124,41 @@ def _parse_ts(value: str) -> datetime:
 # ---------------------------------------------------------------------------
 # 純粋関数(ユニットテスト対象)
 # ---------------------------------------------------------------------------
+
+
+def apply_local_result(state: str, summary: dict, result: dict | None):
+    """常時稼働機の実行結果を反映する。(ジョブの状態, 分類) を返す。
+
+    収集ログの件数が一致していても、その後の保存が時間切れになることがあるため、
+    実行全体の結果が ok でなければ ERROR にする。
+    """
+    # Scheduler側が再開されたジョブは、Cloud Run の結果だけで判定する
+    if result is None or state != "PAUSED":
+        return state, summary
+    if result.get("status") != "ok":
+        summary = {
+            **summary,
+            "outcome": OUTCOME_ERROR,
+            "errors": max(summary.get("errors", 0), 1),
+        }
+    return STATE_MINI, summary
+
+
+def events_for_state(events: list[dict | None], state: str) -> list[dict | None]:
+    """再開されたジョブには、常時稼働機のログを混ぜない。"""
+    if state != "ENABLED":
+        return events
+    return [e for e in events if e and not e.get("local")]
+
+
+def latest_local_results(entries: list[dict]) -> dict[str, dict]:
+    """ジョブ名ごとの、最新の実行結果。"""
+    latest: dict[str, dict] = {}
+    for entry in sorted(entries, key=lambda e: _parse_ts(e["timestamp"])):
+        payload = entry.get("jsonPayload") or {}
+        if payload.get("event") == "result" and payload.get("job"):
+            latest[payload["job"]] = payload
+    return latest
 
 
 def parse_event(entry: dict) -> dict | None:
@@ -300,7 +342,7 @@ def exit_code(
     for state, summary in rows:
         if state == "PAUSED":
             continue
-        if state != "ENABLED":  # ジョブが存在しない・想定外の状態
+        if state not in ("ENABLED", STATE_MINI):  # ジョブが存在しない・想定外の状態
             return 1
         if summary["outcome"] in problems:
             return 1
@@ -348,8 +390,9 @@ def fetch_events(hours: int) -> list[dict | None]:
         )
     )
     flt = (
-        'resource.type="cloud_run_revision" '
-        f'AND resource.labels.service_name="{SERVICE}" '
+        '((resource.type="cloud_run_revision" '
+        f'AND resource.labels.service_name="{SERVICE}") '
+        f'OR logName="projects/{PROJECT}/logs/{MINI_LOG_NAME}") '
         f'AND ({patterns} OR severity>=ERROR OR textPayload:" - ERROR - " '
         'OR textPayload:" - CRITICAL - ")'
     )
@@ -361,7 +404,35 @@ def fetch_events(hours: int) -> list[dict | None]:
         raise RuntimeError(
             f"ログが取得上限({LOG_LIMIT}件)に達しました。--hours を短くしてください"
         )
-    return [parse_event(e) for e in entries]
+    events = []
+    for entry in entries:
+        event = parse_event(entry)
+        if event and entry.get("logName", "").endswith(f"/{MINI_LOG_NAME}"):
+            event["local"] = True
+        events.append(event)
+    return events
+
+
+def local_problem(entries: list[dict], states: list[str]) -> str | None:
+    """常時稼働機が止まっていないか。問題があれば理由を返す。"""
+    ordered = sorted(entries, key=lambda e: _parse_ts(e["timestamp"]))
+    events = [(e.get("jsonPayload") or {}).get("event") for e in ordered]
+    stopped = [i for i, e in enumerate(events) if e in ("halted", "aborted", "crashed")]
+    if stopped and "result" not in events[stopped[-1] :]:
+        return f"常時稼働機が止まっています(最新の記録: {events[stopped[-1]]})"
+    if "ENABLED" not in states and "result" not in events:
+        return "期間内に、常時稼働機の実行結果がありません"
+    return None
+
+
+def fetch_local_entries(hours: int) -> list[dict]:
+    flt = (
+        f'logName="projects/{PROJECT}/logs/{MINI_RESULT_LOG_NAME}" '
+        'AND jsonPayload.event!="alive"'
+    )
+    return _gcloud_json(
+        ["logging", "read", flt, f"--freshness={hours}h", f"--limit={LOG_LIMIT}"]
+    )
 
 
 def job_name(class_no: str, task: str) -> str:
@@ -389,6 +460,8 @@ def main() -> int:
     try:
         states = fetch_job_states()
         events = fetch_events(args.hours)
+        local_entries = fetch_local_entries(args.hours)
+        local = latest_local_results(local_entries)
     except Exception as e:  # noqa: BLE001 取得失敗は「問題なし」にしない
         print(f"[取得失敗] {type(e).__name__}: {str(e)[:200]}")
         return 2
@@ -399,9 +472,15 @@ def main() -> int:
     for cn in classes:
         for task in tasks:
             state = states.get(job_name(cn, task), "(ジョブなし)")
-            summary = summarize(events, cn, task, now)
+            summary = summarize(events_for_state(events, state), cn, task, now)
+            state, summary = apply_local_result(
+                state, summary, local.get(job_name(cn, task))
+            )
             rows.append((state, summary))
             print(render_row(cn, task, state, summary))
+    stopped = local_problem(local_entries, [state for state, _ in rows])
+    if stopped:
+        print(f"\n[要確認] {stopped}")
     unattributed, latest = count_unattributed_errors(events)
     if unattributed:
         when = _parse_ts(latest).strftime("%m-%d %H:%M UTC")
@@ -419,7 +498,8 @@ def main() -> int:
         f"\n[注意] 直近{args.hours}時間のログのみ。ジョブが停止中・期間内に実行がなければ"
         "「実行なし」と表示します。クラス・課題を特定できないERRORは「帰属不明」として別に数えます。"
     )
-    return exit_code(rows, args.strict_not_found, unattributed)
+    code = exit_code(rows, args.strict_not_found, unattributed)
+    return 1 if stopped else code
 
 
 if __name__ == "__main__":

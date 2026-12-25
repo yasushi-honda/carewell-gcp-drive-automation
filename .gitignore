@@ -20,6 +20,8 @@ dist/
 !tests/rules/firebase.json
 !scripts/monitoring/cloud-run-error-alert-policy.json
 !scripts/monitoring/scheduler-job-failure-alert-policy.json
+!scripts/monitoring/mini-collector-failure-alert-policy.json
+!scripts/monitoring/mini-collector-alive-alert-policy.json
 *.key
 *.pem
 .env
