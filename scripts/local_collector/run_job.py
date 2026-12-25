@@ -41,6 +41,30 @@ PORTAL_403_RE = re.compile(
 )
 FORBIDDEN_DETAILS = ("status=403 ", "title='403 Forbidden'")
 MAINTENANCE_DETAIL = "title='メンテナンスページ'"
+# 追記の1回ごとの失敗。再試行で成功することがあるので数えない
+# (使い切った場合は sheets_retry と main の SHEETS_SYNC_FAILED が ERROR を出す)
+RETRIED_ERROR_RE = re.compile(
+    _TIME + r"sheets_service - ERROR - Error appending record to spreadsheet: "
+)
+# ログ送信自身のログ。送信用のハンドラに戻すと、送信失敗が次の送信を呼び続ける
+TRANSPORT_LOGGERS = ("google.cloud.logging", "google.api_core", "urllib3")
+
+
+def _not_transport(record: logging.LogRecord) -> bool:
+    return not record.name.startswith(TRANSPORT_LOGGERS)
+
+
+class _ForbiddenFlag(logging.Handler):
+    """ポータルの403を見つけた時点で、親プロセスに知らせるファイルを作る。"""
+
+    def __init__(self, path: Path):
+        super().__init__(logging.WARNING)
+        self._path = path
+        self.setFormatter(logging.Formatter(LOG_FORMAT))
+
+    def emit(self, record):
+        if PORTAL_403_RE.match(self.format(record)):
+            self._path.touch()
 
 
 class PreflightError(RuntimeError):
@@ -77,7 +101,9 @@ def classify(
     forbidden = any(PORTAL_403_RE.match(t) for t in texts) or any(
         d in t for t in login_errors for d in FORBIDDEN_DETAILS
     )
-    errors = sum(1 for e in entries if " - ERROR - " in e["textPayload"])
+    errors = sum(
+        1 for t in texts if " - ERROR - " in t and not RETRIED_ERROR_RE.match(t)
+    )
     outcome = summarize(events, class_no, task)["outcome"]
 
     if forbidden:
@@ -176,16 +202,18 @@ class _Request:
         return self._body
 
 
-def execute(body: dict, class_no: str, labels: dict) -> dict:
+def execute(body: dict, class_no: str, labels: dict, flag: Path) -> dict:
     import google.cloud.logging
     from google.cloud.logging.handlers import CloudLoggingHandler
 
     client = google.cloud.logging.Client()
     cloud = CloudLoggingHandler(client, name=LOG_NAME, labels=labels)
     cloud.setFormatter(logging.Formatter(LOG_FORMAT))
+    cloud.addFilter(_not_transport)
     capture = _Capture()
+    capture.addFilter(_not_transport)
     root = logging.getLogger()
-    root.handlers = [capture, cloud]
+    root.handlers = [_ForbiddenFlag(flag), capture, cloud]
     root.setLevel(logging.INFO)
 
     try:
@@ -219,10 +247,12 @@ def run() -> int:
     parser.add_argument("--class", dest="class_no", required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--job", required=True)
+    parser.add_argument("--forbidden-flag", required=True, type=Path)
     args = parser.parse_args()
 
     body = json.loads(Path(args.body).read_text(encoding="utf-8"))
-    result = execute(body, args.class_no, {"run_id": args.run_id, "job": args.job})
+    labels = {"run_id": args.run_id, "job": args.job}
+    result = execute(body, args.class_no, labels, args.forbidden_flag)
     Path(args.result).write_text(json.dumps(result), encoding="utf-8")
     return 0
 

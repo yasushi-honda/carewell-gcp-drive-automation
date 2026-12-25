@@ -23,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,6 +40,7 @@ PROJECT = "carewell-automation"
 REGION = "asia-northeast1"
 EVENT_LOG_NAME = "carewell-mini-result"
 JOB_TIMEOUT_SEC = 3000  # Cloud Run のリクエストのタイムアウトと同じ
+POLL_SEC = 0.5
 MAX_CONSECUTIVE_FAILURES = 3
 CHILD_ENV = {
     "GCP_PROJECT": PROJECT,
@@ -129,11 +131,13 @@ def run_child(
 ) -> dict:
     """子プロセスを専用の一時ディレクトリで実行し、終了後に必ず削除する。
 
-    command の中の "{tmp}" は一時ディレクトリに置き換える。
+    command の中の "{tmp}" は一時ディレクトリに置き換える。子が "{tmp}/forbidden" を
+    作ったら(ポータルの403)、終了を待たずに止める。
     """
     tmp = work_dir / "tmp" / uuid.uuid4().hex
     tmp.mkdir(parents=True, mode=0o700)
     result_file = tmp / "result.json"
+    flag = tmp / "forbidden"
     command = [part.replace("{tmp}", str(tmp)) for part in command]
     try:
         process = subprocess.Popen(
@@ -143,14 +147,21 @@ def run_child(
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        deadline = time.monotonic() + timeout
         try:
-            process.wait(timeout=timeout)
-        except BaseException as e:
-            _kill_tree(process.pid)
-            process.wait()
-            if isinstance(e, subprocess.TimeoutExpired):
-                return {"status": "failed", "outcome": "TIMEOUT"}
-            raise
+            while process.poll() is None:
+                if flag.exists() or time.monotonic() >= deadline:
+                    break
+                time.sleep(POLL_SEC)
+        finally:
+            # 中断(SIGTERMを含む)でも、子と孫を残さない
+            if process.poll() is None:
+                _kill_tree(process.pid)
+                process.wait()
+        if flag.exists():
+            return {"status": "forbidden", "outcome": "PORTAL_403"}
+        if time.monotonic() >= deadline:
+            return {"status": "failed", "outcome": "TIMEOUT"}
         try:
             return json.loads(result_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -163,13 +174,25 @@ def run_child(
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def run_cycle(jobs: list[dict], work_dir: Path, run_one, emit) -> None:
-    """ジョブを順に実行し、停止の規則を適用する。"""
+def run_cycle(
+    jobs: list[dict], work_dir: Path, run_one, emit, still_allowed=lambda job: True
+) -> None:
+    """ジョブを順に実行し、停止の規則を適用する。
+
+    停止の状態はファイルに保存してから記録を送る。送信に失敗しても停止は保たれる。
+    """
     halt = work_dir / "HALT"
     state_file = work_dir / "state.json"
-    emit({"event": "alive"})
+
+    def report(event: dict) -> None:
+        try:
+            emit(event)
+        except Exception as e:  # noqa: BLE001 記録の失敗で停止の判断を崩さない
+            print(f"記録の送信に失敗しました: {type(e).__name__}", file=sys.stderr)
+
+    report({"event": "alive"})
     if halt.exists():
-        emit({"event": "halted", "reason": halt.read_text(encoding="utf-8")})
+        report({"event": "halted", "reason": halt.read_text(encoding="utf-8")})
         return
     try:
         failures = json.loads(state_file.read_text(encoding="utf-8"))["failures"]
@@ -177,9 +200,11 @@ def run_cycle(jobs: list[dict], work_dir: Path, run_one, emit) -> None:
         failures = 0
 
     for job in jobs:
+        # 周回は数時間かかるので、1件ごとにScheduler側が停止中のままかを確かめる
+        if not still_allowed(job):
+            report({"event": "aborted", "reason": "scheduler_changed"})
+            return
         result = run_one(job, work_dir)
-        emit({"event": "result", "job": job["name"], **result})
-        emit({"event": "alive"})
         status = result["status"]
         reason = None
         if status == "ok":
@@ -193,8 +218,11 @@ def run_cycle(jobs: list[dict], work_dir: Path, run_one, emit) -> None:
         if reason:
             halt.write_text(reason, encoding="utf-8")
             failures = 0  # HALTを消せば、数え直して再開する
-            emit({"event": "halted", "reason": reason})
         state_file.write_text(json.dumps({"failures": failures}), encoding="utf-8")
+        report({"event": "result", "job": job["name"], **result})
+        report({"event": "alive"})
+        if reason:
+            report({"event": "halted", "reason": reason})
         if reason or status == "maintenance":
             return
 
@@ -242,10 +270,12 @@ def _child_runner(run_id: str):
                     run_id,
                     "--job",
                     job["name"],
+                    "--forbidden-flag",
+                    "{tmp}/forbidden",
                 ],
                 work_dir,
                 JOB_TIMEOUT_SEC,
-                env=CHILD_ENV,
+                env=child_env(Path.home()),
             )
         finally:
             body_file.unlink(missing_ok=True)
@@ -253,11 +283,30 @@ def _child_runner(run_id: str):
     return run_one
 
 
+def _scheduler_still_paused(job: dict) -> bool:
+    try:
+        return any(j == job for j in select_jobs(fetch_scheduler_jobs()))
+    except Exception:  # noqa: BLE001 確認できなければ実行しない
+        return False
+
+
+def child_env(home: Path) -> dict:
+    """子プロセスの環境変数。ブラウザは setup_user.sh がホームに入れたものを使う。"""
+    return {**CHILD_ENV, "PLAYWRIGHT_BROWSERS_PATH": str(home / "browsers")}
+
+
+def _exit_on_signal(signum, frame):
+    raise SystemExit(128 + signum)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", required=True, type=Path)
     parser.add_argument("--only", help="1件だけ実行する(ジョブ名)")
     args = parser.parse_args()
+    # 停止の指示でも、子プロセスを片付けてから終了する
+    signal.signal(signal.SIGTERM, _exit_on_signal)
+    signal.signal(signal.SIGHUP, _exit_on_signal)
 
     import google.cloud.logging
 
@@ -284,7 +333,13 @@ def main() -> int:
             if not jobs:
                 print(f"対象にないジョブです: {args.only}")
                 return 2
-        run_cycle(jobs, args.work_dir, _child_runner(run_id), emit)
+        run_cycle(
+            jobs,
+            args.work_dir,
+            _child_runner(run_id),
+            emit,
+            _scheduler_still_paused,
+        )
     return 0
 
 

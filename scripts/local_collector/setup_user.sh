@@ -102,6 +102,10 @@ for _ in $(seq 1 60); do
 done
 echo "== LaunchDaemon からの起動確認"
 as_user tail -5 "$HOME_DIR/work/probe.log" 2>/dev/null || echo "(出力なし)"
+PROBE_OK=0
+if as_user grep -q 'status=200 login_field=True' "$HOME_DIR/work/probe.log" 2>/dev/null; then
+  PROBE_OK=1
+fi
 launchctl bootout system/$PROBE_LABEL 2>/dev/null || true
 rm -f "$PROBE_PLIST"
 
@@ -111,3 +115,5 @@ if sudo -u "$SOURCE_USER" ls "$HOME_DIR" >/dev/null 2>&1; then
   exit 1
 fi
 echo "== 分離: OK($SOURCE_USER から $HOME_DIR は読めません)"
+[[ $PROBE_OK -eq 1 ]] || { echo "== 起動確認: 失敗(上の出力を確認してください)"; exit 1; }
+echo "== 起動確認: OK"

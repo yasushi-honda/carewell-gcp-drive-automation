@@ -2,6 +2,7 @@
 
 import base64
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -288,6 +289,74 @@ class TestStopRules:
         with run_cycle.exclusive_lock(tmp_path) as first:
             with run_cycle.exclusive_lock(tmp_path) as second:
                 assert first and not second
+
+
+def test_child_uses_the_browser_installed_in_home(tmp_path):
+    env = run_cycle.child_env(tmp_path)
+    assert env["PLAYWRIGHT_BROWSERS_PATH"] == str(tmp_path / "browsers")
+    assert env["CAREWELL_BROWSER_SANDBOX"] == "1"
+
+
+class TestStopIsDurable:
+    def test_halt_is_saved_even_if_reporting_fails(self, tmp_path):
+        def broken(event):
+            raise ConnectionError("logging down")
+
+        run, calls = _runner(["forbidden"])
+        run_cycle.run_cycle(run_cycle.select_jobs(_all_jobs()), tmp_path, run, broken)
+        assert len(calls) == 1
+        assert (tmp_path / "HALT").exists()
+
+    def test_resumed_scheduler_job_stops_the_cycle(self, tmp_path):
+        run, calls = _runner(["ok", "ok"])
+        answers = iter([True, False])
+        events = []
+        run_cycle.run_cycle(
+            run_cycle.select_jobs(_all_jobs()),
+            tmp_path,
+            run,
+            events.append,
+            lambda job: next(answers),
+        )
+        assert len(calls) == 1
+        assert events[-1] == {"event": "aborted", "reason": "scheduler_changed"}
+
+    def test_403_flag_stops_the_child_without_waiting(self, tmp_path):
+        code = (
+            "import sys,time,pathlib;"
+            "pathlib.Path(sys.argv[1]).touch();time.sleep(60)"
+        )
+        started = time.monotonic()
+        result = run_cycle.run_child(
+            [sys.executable, "-c", code, "{tmp}/forbidden"], tmp_path, timeout=30
+        )
+        assert result["status"] == "forbidden"
+        assert time.monotonic() - started < 20
+
+
+def test_retried_sheet_error_is_not_counted():
+    lines = [
+        START,
+        MAIN.replace("main", "sheets_service")
+        + "ERROR - Error appending record to spreadsheet: 503",
+        PREFIX + "✓ Count verification passed: 6/6",
+    ]
+    assert _classify(lines)["status"] == "ok"
+
+
+def test_portal_403_warning_creates_flag(tmp_path):
+    handler = run_job._ForbiddenFlag(tmp_path / "flag")
+    record = logging.LogRecord(
+        "playwright_automation",
+        logging.WARNING,
+        __file__,
+        1,
+        "[carewell-№03-課題②] Portal returned HTTP 403: https://x/",
+        None,
+        None,
+    )
+    handler.handle(record)
+    assert (tmp_path / "flag").exists()
 
 
 def test_browser_sandbox_is_enabled_for_child_processes():
