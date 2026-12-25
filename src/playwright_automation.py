@@ -232,8 +232,20 @@ class PlaywrightAutomationEngine:
         """Launch Chromium browser in headless mode"""
         self.logger.info("Launching Chromium browser")
         self.playwright = sync_playwright().start()
+        # Cloud Run(コンテナ内)はサンドボックスを使えない。専用ユーザーで動かす常時稼働機では
+        # CAREWELL_BROWSER_SANDBOX=1 でサンドボックスを有効にする
+        sandbox = os.getenv("CAREWELL_BROWSER_SANDBOX") == "1"
+        args = ["--disable-dev-shm-usage"]
+        options = {}
+        if sandbox:
+            options["chromium_sandbox"] = True
+        else:
+            args.insert(0, "--no-sandbox")
+        browser_path = os.getenv("CAREWELL_BROWSER_PATH")
+        if browser_path:
+            options["executable_path"] = browser_path
         self.browser = self.playwright.chromium.launch(
-            headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
+            headless=True, args=args, **options
         )
         return self.browser
 
@@ -294,6 +306,13 @@ class PlaywrightAutomationEngine:
         """Wait for navigation to complete"""
         time.sleep(wait_ms / 1000)
 
+    def _warn_if_forbidden(self, response) -> None:
+        """ログイン後を含め、画面の読み込みが403になったら記録する(拒否の検知用)。"""
+        if response.status == 403 and response.request.resource_type == "document":
+            self.logger.warning(
+                f"Portal returned HTTP 403: {_redact_url(response.url)}"
+            )
+
     def _login(self) -> Page:
         """
         Login to Carewell web service
@@ -305,10 +324,12 @@ class PlaywrightAutomationEngine:
 
         self.logger.info(f"Navigating to {CarewellSelectors.BASE_URL}")
         context = self.browser.new_context()
+        context.on("response", self._warn_if_forbidden)
         self.page = context.new_page()
         self.page.set_default_timeout(CarewellConfig.PAGE_TIMEOUT)
 
-        self.page.goto(CarewellSelectors.BASE_URL, wait_until="networkidle")
+        response = self.page.goto(CarewellSelectors.BASE_URL, wait_until="networkidle")
+        status = response.status if response else None
         self.logger.info(f"Page loaded: {self.page.title()}")
 
         # Wait for frames to load
@@ -341,6 +362,7 @@ class PlaywrightAutomationEngine:
                 title = "(取得できません)"
             raise LoginFormNotFoundError(
                 "ログイン欄が見つかりません(画面変更・入口URL変更の疑い)。"
+                f"status={status} "
                 f"url={_redact_url(self.page.url)} title={title!r} frames=[{frames}] "
                 f"selector={CarewellSelectors.LOGIN_USER_ID}"
             )

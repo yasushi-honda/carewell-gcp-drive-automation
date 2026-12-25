@@ -1,0 +1,308 @@
+"""常時稼働機で収集を動かすランナー(scripts/local_collector)のテスト。"""
+
+import base64
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from unittest.mock import MagicMock
+
+import pytest
+
+sys.path.insert(0, "src")
+
+from scripts.local_collector import run_cycle, run_job  # noqa: E402
+
+CLASS_03 = "令和8年度 デジタル中核人材養成研修 №03"
+PREFIX = (
+    "2026-12-25 00:00:00,000 - playwright_automation - INFO - [carewell-№03-課題②] "
+)
+MAIN = "2026-12-25 00:00:00,000 - main - "
+
+
+def _entries(*lines):
+    ts = datetime(2026, 12, 25, tzinfo=timezone.utc)
+    return [
+        {
+            "textPayload": line,
+            "timestamp": ts.replace(second=i).isoformat().replace("+00:00", "Z"),
+        }
+        for i, line in enumerate(lines)
+    ]
+
+
+START = MAIN + f"INFO - Starting file collection for class={CLASS_03}, task_id=課題②"
+OK_RESPONSE = {
+    "status": "success",
+    "submissions_found": 6,
+    "processed": 2,
+    "skipped": 4,
+    "failed": 0,
+    "count_verified": True,
+}
+
+
+def _classify(lines, response=OK_RESPONSE, http_status=200):
+    return run_job.classify(_entries(*lines), "03", "課題②", http_status, response)
+
+
+class TestClassify:
+    def test_verified_count_without_errors_is_ok(self):
+        result = _classify([START, PREFIX + "✓ Count verification passed: 6/6"])
+        assert result["status"] == "ok"
+        assert result["processed"] == 2
+
+    def test_confirmed_zero_is_ok(self):
+        response = {"status": "success", "submissions_found": 0, "failed": 0}
+        result = _classify([START, PREFIX + "提出されたレポートはありません"], response)
+        assert result["status"] == "ok"
+
+    def test_zero_response_without_confirmation_is_not_ok(self):
+        response = {"status": "success", "submissions_found": 0, "failed": 0}
+        assert _classify([START], response)["status"] == "failed"
+
+    def test_swallowed_extraction_error_is_not_ok_even_with_http_200(self):
+        lines = [
+            START,
+            PREFIX.replace("INFO", "ERROR") + "Error extracting submissions",
+        ]
+        assert _classify(lines)["status"] == "failed"
+
+    def test_sheets_sync_failure_without_class_prefix_is_not_ok(self):
+        lines = [
+            START,
+            PREFIX + "✓ Count verification passed: 6/6",
+            MAIN + "ERROR - SHEETS_SYNC_FAILED: 氏名テスト (N0000000) - a.docx",
+        ]
+        assert _classify(lines)["status"] == "failed"
+
+    def test_task_not_found_is_not_ok(self):
+        response = {"status": "success", "submissions_found": 0, "failed": 0}
+        lines = [START, PREFIX + "Task not found (likely not yet created): 課題②"]
+        assert _classify(lines, response)["status"] == "failed"
+
+    def test_count_mismatch_is_not_ok(self):
+        lines = [START, PREFIX + "Extracted 5 submissions but UI shows 6"]
+        assert _classify(lines)["status"] == "failed"
+
+    @pytest.mark.parametrize(
+        "detail",
+        ["status=403 title='403 Forbidden'", "status=200 title='403 Forbidden'"],
+    )
+    def test_login_refusal_is_forbidden(self, detail):
+        lines = [
+            START,
+            MAIN + f"ERROR - Error during execution: ログイン欄なし {detail}",
+        ]
+        result = _classify(lines, {"status": "error"}, 500)
+        assert result["status"] == "forbidden"
+
+    def test_403_after_login_is_forbidden(self):
+        lines = [START, PREFIX.replace("INFO", "WARNING") + "Portal returned HTTP 403"]
+        assert _classify(lines)["status"] == "forbidden"
+
+    def test_maintenance_page_is_distinguished(self):
+        lines = [
+            START,
+            MAIN + "ERROR - Error during execution: title='メンテナンスページ'",
+        ]
+        assert _classify(lines, {"status": "error"}, 500)["status"] == "maintenance"
+
+    def test_403_in_a_student_file_name_is_not_forbidden(self):
+        lines = [
+            START,
+            MAIN + "INFO - Downloading: 403 Forbidden.docx",
+            PREFIX + "✓ Count verification passed: 6/6",
+        ]
+        assert _classify(lines)["status"] == "ok"
+
+    def test_result_contains_no_log_text(self):
+        lines = [START, MAIN + "ERROR - Failed to download 氏名テスト.docx: boom"]
+        assert "氏名テスト" not in json.dumps(_classify(lines), ensure_ascii=False)
+
+
+class TestPreflight:
+    def _db(self, docs):
+        db = MagicMock()
+        files = (
+            db.collection.return_value.document.return_value.collection.return_value
+        ).document.return_value.collection.return_value
+        files.limit.return_value.get.return_value = docs
+        return db, files
+
+    def test_read_error_propagates(self):
+        db, files = self._db([])
+        files.limit.return_value.get.side_effect = PermissionError("denied")
+        with pytest.raises(PermissionError):
+            run_job.check_firestore_read(db, CLASS_03, "課題②")
+
+    def test_existing_record_must_be_found_by_duplicate_query(self):
+        doc = MagicMock()
+        doc.to_dict.return_value = {"student_id": "N1", "submit_date": "d"}
+        db, files = self._db([doc])
+        query = files.where.return_value.where.return_value.limit.return_value
+        query.get.return_value = []
+        with pytest.raises(run_job.PreflightError):
+            run_job.check_firestore_read(db, CLASS_03, "課題②")
+
+    def test_empty_collection_passes(self):
+        db, _ = self._db([])
+        run_job.check_firestore_read(db, CLASS_03, "課題②")
+
+    @pytest.mark.parametrize("folder_ok,sheet_ok", [(False, True), (True, False)])
+    def test_missing_write_access_stops_before_portal(self, folder_ok, sheet_ok):
+        drive = MagicMock()
+        drive.files.return_value.get.return_value.execute.side_effect = [
+            {"capabilities": {"canAddChildren": folder_ok}},
+            {"capabilities": {"canEdit": sheet_ok}},
+        ]
+        with pytest.raises(run_job.PreflightError):
+            run_job.check_write_access(drive, "folder", "sheet")
+
+
+def _job(name, class_name, task_id, state="PAUSED"):
+    body = {
+        "class_name": class_name,
+        "task_id": task_id,
+        "task_pattern": task_id,
+        "drive_folder_id": "f",
+        "spreadsheet_id": "s",
+    }
+    return {
+        "name": f"projects/p/locations/l/jobs/{name}",
+        "state": state,
+        "httpTarget": {
+            "body": base64.b64encode(json.dumps(body).encode("utf-8")).decode()
+        },
+    }
+
+
+def _all_jobs():
+    jobs = []
+    for name, class_name, task_id in run_cycle.expected_jobs():
+        jobs.append(_job(name, class_name, task_id))
+    return jobs
+
+
+class TestSelectJobs:
+    def test_nineteen_jobs_without_class10_task1(self):
+        names = [j["name"] for j in run_cycle.select_jobs(_all_jobs())]
+        assert len(names) == 19
+        assert "carewell-class10-task01" not in names
+        assert "carewell-class10-task02" in names
+
+    def test_body_without_base64_padding_is_accepted(self):
+        jobs = _all_jobs()
+        for job in jobs:
+            job["httpTarget"]["body"] = job["httpTarget"]["body"].rstrip("=")
+        assert len(run_cycle.select_jobs(jobs)) == 19
+
+    def test_enabled_job_is_refused_to_avoid_double_run(self):
+        jobs = _all_jobs()
+        jobs[0]["state"] = "ENABLED"
+        with pytest.raises(run_cycle.ConfigError):
+            run_cycle.select_jobs(jobs)
+
+    def test_body_for_another_class_is_refused(self):
+        jobs = _all_jobs()
+        jobs[0] = _job("carewell-class01-task01", CLASS_03, "課題①")
+        with pytest.raises(run_cycle.ConfigError):
+            run_cycle.select_jobs(jobs)
+
+    def test_missing_job_is_refused(self):
+        with pytest.raises(run_cycle.ConfigError):
+            run_cycle.select_jobs(_all_jobs()[1:])
+
+
+def _runner(statuses):
+    seq = iter(statuses)
+    calls = []
+
+    def run(job, work_dir):
+        calls.append(job["name"])
+        return {"status": next(seq)}
+
+    return run, calls
+
+
+def _cycle(tmp_path, statuses):
+    events = []
+    run, calls = _runner(statuses)
+    jobs = run_cycle.select_jobs(_all_jobs())
+    run_cycle.run_cycle(jobs, tmp_path, run, events.append)
+    return calls, events
+
+
+class TestStopRules:
+    def test_all_ok_runs_every_job_and_reports_alive(self, tmp_path):
+        calls, events = _cycle(tmp_path, ["ok"] * 19)
+        assert len(calls) == 19
+        assert sum(e["event"] == "result" for e in events) == 19
+        assert sum(e["event"] == "alive" for e in events) == 20
+
+    def test_forbidden_stops_at_once_and_stays_stopped(self, tmp_path):
+        calls, _ = _cycle(tmp_path, ["forbidden"])
+        assert len(calls) == 1
+        assert (tmp_path / "HALT").exists()
+        calls, events = _cycle(tmp_path, [])
+        assert calls == []
+        assert [e["event"] for e in events] == ["alive", "halted"]
+
+    def test_three_consecutive_failures_halt_across_cycles(self, tmp_path):
+        calls, _ = _cycle(tmp_path, ["failed", "failed", "maintenance"])
+        assert len(calls) == 3 and not (tmp_path / "HALT").exists()
+        calls, _ = _cycle(tmp_path, ["failed"])
+        assert len(calls) == 1
+        assert (tmp_path / "HALT").exists()
+
+    def test_success_resets_the_failure_count(self, tmp_path):
+        _cycle(tmp_path, ["failed", "failed", "ok"] + ["ok"] * 16)
+        assert not (tmp_path / "HALT").exists()
+
+    def test_maintenance_ends_the_cycle_without_halting(self, tmp_path):
+        calls, _ = _cycle(tmp_path, ["maintenance"])
+        assert len(calls) == 1
+        assert not (tmp_path / "HALT").exists()
+
+    def test_second_runner_does_nothing(self, tmp_path):
+        with run_cycle.exclusive_lock(tmp_path) as first:
+            with run_cycle.exclusive_lock(tmp_path) as second:
+                assert first and not second
+
+
+class TestRunChild:
+    def test_timeout_kills_grandchildren_and_removes_tmp(self, tmp_path):
+        pid_file = tmp_path / "grandchild.pid"
+        code = (
+            "import subprocess,sys,time;"
+            "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],"
+            "start_new_session=True);"
+            f"open({str(pid_file)!r},'w').write(str(p.pid));"
+            "time.sleep(60)"
+        )
+        result = run_cycle.run_child(
+            [sys.executable, "-c", code], tmp_path / "work", timeout=2
+        )
+        assert result["status"] == "failed"
+        assert result["outcome"] == "TIMEOUT"
+        pid = int(pid_file.read_text())
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        state = subprocess.run(
+            ["ps", "-o", "state=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+        assert state in ("", "Z")
+        assert list((tmp_path / "work" / "tmp").iterdir()) == []
+
+    def test_child_without_result_is_failed(self, tmp_path):
+        result = run_cycle.run_child(
+            [sys.executable, "-c", "pass"], tmp_path, timeout=30
+        )
+        assert result["status"] == "failed"
+        assert result["outcome"] == "NO_RESULT"

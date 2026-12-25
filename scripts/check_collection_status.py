@@ -52,6 +52,8 @@ from scripts.hide_sensitive_sheets import TARGET_CLASSES, TASK_TAB_NAMES  # noqa
 PROJECT = "carewell-automation"
 REGION = "asia-northeast1"
 SERVICE = "carewell-file-collector"
+# 常時稼働機で収集したときのログ名(scripts/local_collector/run_job.py の LOG_NAME)
+MINI_LOG_NAME = "carewell-mini-collector"
 LOG_LIMIT = 2000
 # 結果が未確定でも、最後のログがこの秒数より新しければ「実行中」とみなす(中断とは断定しない)。
 # Cloud Runのリクエストのタイムアウト(3000秒)に余裕を足した値。大きな課題はリンク取得だけで
@@ -348,8 +350,9 @@ def fetch_events(hours: int) -> list[dict | None]:
         )
     )
     flt = (
-        'resource.type="cloud_run_revision" '
-        f'AND resource.labels.service_name="{SERVICE}" '
+        '((resource.type="cloud_run_revision" '
+        f'AND resource.labels.service_name="{SERVICE}") '
+        f'OR logName="projects/{PROJECT}/logs/{MINI_LOG_NAME}") '
         f'AND ({patterns} OR severity>=ERROR OR textPayload:" - ERROR - " '
         'OR textPayload:" - CRITICAL - ")'
     )
