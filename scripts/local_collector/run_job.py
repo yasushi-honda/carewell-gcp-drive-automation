@@ -11,6 +11,7 @@ Cloud Run と同じ `main.main()` を、Scheduler のジョブと同じ body で
 import argparse
 import json
 import logging
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,8 +29,18 @@ from scripts.check_collection_status import (  # noqa: E402
 
 LOG_NAME = "carewell-mini-collector"
 LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-FORBIDDEN_MARKERS = ("403 Forbidden", "status=403", "Portal returned HTTP 403")
-MAINTENANCE_MARKER = "メンテナンスページ"
+# 停止の判断は、収集コードが出す固定の行だけで行う。ログにはファイル名など
+# 受講者が決められる文字列も出るため、行の先頭(時刻・ロガー名・固定の文面)まで一致させる
+_TIME = r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} - "
+LOGIN_ERROR_RE = re.compile(
+    _TIME + r"main - ERROR - Error during execution: ログイン欄が見つかりません"
+)
+PORTAL_403_RE = re.compile(
+    _TIME
+    + r"playwright_automation - WARNING - (\[[^\]]*\] )?Portal returned HTTP 403: "
+)
+FORBIDDEN_DETAILS = ("status=403 ", "title='403 Forbidden'")
+MAINTENANCE_DETAIL = "title='メンテナンスページ'"
 
 
 class PreflightError(RuntimeError):
@@ -52,11 +63,6 @@ class _Capture(logging.Handler):
         )
 
 
-def _is_portal_signal(text: str) -> bool:
-    """ポータルの拒否・停止を表しうる行だけを見る(ファイル名などの本文は見ない)。"""
-    return " - ERROR - " in text or " - WARNING - " in text
-
-
 def classify(
     entries: list[dict],
     class_no: str,
@@ -66,13 +72,17 @@ def classify(
 ) -> dict:
     """1回の実行の合否を、件数と分類だけの辞書にする。"""
     events = [parse_event(e) for e in entries]
-    signals = [e["textPayload"] for e in entries if _is_portal_signal(e["textPayload"])]
+    texts = [e["textPayload"] for e in entries]
+    login_errors = [t for t in texts if LOGIN_ERROR_RE.match(t)]
+    forbidden = any(PORTAL_403_RE.match(t) for t in texts) or any(
+        d in t for t in login_errors for d in FORBIDDEN_DETAILS
+    )
     errors = sum(1 for e in entries if " - ERROR - " in e["textPayload"])
     outcome = summarize(events, class_no, task)["outcome"]
 
-    if any(m in s for s in signals for m in FORBIDDEN_MARKERS):
+    if forbidden:
         status = "forbidden"
-    elif any(MAINTENANCE_MARKER in s for s in signals):
+    elif any(MAINTENANCE_DETAIL in t for t in login_errors):
         status = "maintenance"
     elif (
         http_status == 200

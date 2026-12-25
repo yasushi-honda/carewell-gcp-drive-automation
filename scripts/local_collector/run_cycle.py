@@ -40,6 +40,12 @@ REGION = "asia-northeast1"
 EVENT_LOG_NAME = "carewell-mini-result"
 JOB_TIMEOUT_SEC = 3000  # Cloud Run のリクエストのタイムアウトと同じ
 MAX_CONSECUTIVE_FAILURES = 3
+CHILD_ENV = {
+    "GCP_PROJECT": PROJECT,
+    "GOOGLE_CLOUD_PROJECT": PROJECT,
+    # 常時稼働機はコンテナではないので、ブラウザのサンドボックスを有効にする
+    "CAREWELL_BROWSER_SANDBOX": "1",
+}
 
 
 class ConfigError(RuntimeError):
@@ -239,7 +245,7 @@ def _child_runner(run_id: str):
                 ],
                 work_dir,
                 JOB_TIMEOUT_SEC,
-                env={"GCP_PROJECT": PROJECT, "GOOGLE_CLOUD_PROJECT": PROJECT},
+                env=CHILD_ENV,
             )
         finally:
             body_file.unlink(missing_ok=True)

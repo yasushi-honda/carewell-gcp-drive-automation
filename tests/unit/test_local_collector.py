@@ -89,24 +89,29 @@ class TestClassify:
 
     @pytest.mark.parametrize(
         "detail",
-        ["status=403 title='403 Forbidden'", "status=200 title='403 Forbidden'"],
+        ["status=403 title='x'", "status=200 title='403 Forbidden'"],
     )
     def test_login_refusal_is_forbidden(self, detail):
         lines = [
             START,
-            MAIN + f"ERROR - Error during execution: ログイン欄なし {detail}",
+            MAIN
+            + f"ERROR - Error during execution: ログイン欄が見つかりません。{detail} url=x",
         ]
         result = _classify(lines, {"status": "error"}, 500)
         assert result["status"] == "forbidden"
 
     def test_403_after_login_is_forbidden(self):
-        lines = [START, PREFIX.replace("INFO", "WARNING") + "Portal returned HTTP 403"]
+        lines = [
+            START,
+            PREFIX.replace("INFO", "WARNING") + "Portal returned HTTP 403: https://x/",
+        ]
         assert _classify(lines)["status"] == "forbidden"
 
     def test_maintenance_page_is_distinguished(self):
         lines = [
             START,
-            MAIN + "ERROR - Error during execution: title='メンテナンスページ'",
+            MAIN
+            + "ERROR - Error during execution: ログイン欄が見つかりません。title='メンテナンスページ'",
         ]
         assert _classify(lines, {"status": "error"}, 500)["status"] == "maintenance"
 
@@ -117,6 +122,19 @@ class TestClassify:
             PREFIX + "✓ Count verification passed: 6/6",
         ]
         assert _classify(lines)["status"] == "ok"
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            MAIN + "ERROR - Failed to download 403 Forbidden status=403 .docx: boom",
+            MAIN + "ERROR - Failed to download title='403 Forbidden'.docx: boom",
+            PREFIX.replace("INFO", "WARNING")
+            + "Retry Portal returned HTTP 403: a.docx",
+            MAIN + "ERROR - Failed: title='メンテナンスページ'.docx",
+        ],
+    )
+    def test_file_names_cannot_stop_the_collector(self, line):
+        assert _classify([START, line])["status"] in ("ok", "failed")
 
     def test_result_contains_no_log_text(self):
         lines = [START, MAIN + "ERROR - Failed to download 氏名テスト.docx: boom"]
@@ -270,6 +288,10 @@ class TestStopRules:
         with run_cycle.exclusive_lock(tmp_path) as first:
             with run_cycle.exclusive_lock(tmp_path) as second:
                 assert first and not second
+
+
+def test_browser_sandbox_is_enabled_for_child_processes():
+    assert run_cycle.CHILD_ENV["CAREWELL_BROWSER_SANDBOX"] == "1"
 
 
 class TestRunChild:

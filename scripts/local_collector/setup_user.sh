@@ -32,10 +32,12 @@ chown "$USER_NAME":staff "$HOME_DIR"
 chmod 700 "$HOME_DIR"
 
 # 2. SSH(実行者の authorized_keys を写す。内容を画面に出して確認できるようにする)
-install -d -o "$USER_NAME" -g staff -m 700 "$HOME_DIR/.ssh"
-install -o "$USER_NAME" -g staff -m 600 "$SOURCE_KEYS" "$HOME_DIR/.ssh/authorized_keys"
+# ホーム内のファイルは専用ユーザーの権限で扱う(root がリンクをたどって別の場所を書き換えないように)
+as_user() { sudo -u "$USER_NAME" -H "$@"; }
+as_user /bin/bash -c 'umask 077 && mkdir -p "$HOME/.ssh" && cat > "$HOME/.ssh/authorized_keys"' \
+  < "$SOURCE_KEYS"
 echo "== 登録した公開鍵(末尾のコメント)"
-awk 'NF {print "  " $NF}' "$HOME_DIR/.ssh/authorized_keys"
+as_user awk 'NF {print "  " $NF}' "$HOME_DIR/.ssh/authorized_keys"
 if dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then
   dseditgroup -o edit -a "$USER_NAME" -t user com.apple.access_ssh
 fi
@@ -71,7 +73,7 @@ PY
 EOF
 
 # 4. LaunchDaemon から一度だけ起動する(SSH のセッションとは環境が違うため)
-rm -f "$HOME_DIR/work/probe.log"
+as_user rm -f "$HOME_DIR/work/probe.log"
 cat > "$PROBE_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -95,11 +97,11 @@ EOF
 chmod 644 "$PROBE_PLIST"
 launchctl bootstrap system "$PROBE_PLIST"
 for _ in $(seq 1 60); do
-  grep -qE 'status=|Error' "$HOME_DIR/work/probe.log" 2>/dev/null && break
+  as_user grep -qE 'status=|Error' "$HOME_DIR/work/probe.log" 2>/dev/null && break
   sleep 2
 done
 echo "== LaunchDaemon からの起動確認"
-tail -5 "$HOME_DIR/work/probe.log" 2>/dev/null || echo "(出力なし)"
+as_user tail -5 "$HOME_DIR/work/probe.log" 2>/dev/null || echo "(出力なし)"
 launchctl bootout system/$PROBE_LABEL 2>/dev/null || true
 rm -f "$PROBE_PLIST"
 
