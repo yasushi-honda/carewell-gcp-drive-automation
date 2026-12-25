@@ -7,6 +7,7 @@
 - ポータルが拒否(403)したら、1件で停止ファイル(HALT)を作る。人が消すまで実行しない
 - メンテナンス中の画面なら、その周回を終える(次の周回は最初の1件で分かる)
 - 失敗が連続3件(周回をまたいで数える)で停止ファイルを作る
+- クラス・課題が一覧に見つからない場合は、その場で1回だけやり直す(一時的に起きる)
 
 使い方:
   python scripts/local_collector/run_cycle.py --work-dir DIR            # 全件
@@ -33,7 +34,10 @@ sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from config.classes import KNOWN_CLASSES  # noqa: E402
-from scripts.check_collection_status import job_name  # noqa: E402
+from scripts.check_collection_status import (  # noqa: E402
+    OUTCOME_NOT_FOUND,
+    job_name,
+)
 from scripts.hide_sensitive_sheets import TASK_TAB_NAMES, classes_for_task  # noqa: E402
 
 PROJECT = "carewell-automation"
@@ -205,6 +209,11 @@ def run_cycle(
             report({"event": "aborted", "reason": "scheduler_changed"})
             return
         result = run_one(job, work_dir)
+        if result.get("outcome") == OUTCOME_NOT_FOUND:
+            # 1回目は通知しない記録にして、やり直した結果で合否を決める
+            report({"event": "retry", "job": job["name"], "outcome": result["outcome"]})
+            report({"event": "alive"})
+            result = run_one(job, work_dir)
         status = result["status"]
         reason = None
         if status == "ok":

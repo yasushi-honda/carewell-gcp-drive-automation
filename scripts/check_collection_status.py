@@ -54,6 +54,10 @@ REGION = "asia-northeast1"
 SERVICE = "carewell-file-collector"
 # 常時稼働機で収集したときのログ名(scripts/local_collector/run_job.py の LOG_NAME)
 MINI_LOG_NAME = "carewell-mini-collector"
+# 周回の実行結果(scripts/local_collector/run_cycle.py の EVENT_LOG_NAME)
+MINI_RESULT_LOG_NAME = "carewell-mini-result"
+# 常時稼働機が実行するジョブの状態(Scheduler側は停止中でも、結果を判定する)
+STATE_MINI = "MINI"
 LOG_LIMIT = 2000
 # 結果が未確定でも、最後のログがこの秒数より新しければ「実行中」とみなす(中断とは断定しない)。
 # Cloud Runのリクエストのタイムアウト(3000秒)に余裕を足した値。大きな課題はリンク取得だけで
@@ -119,6 +123,33 @@ def _parse_ts(value: str) -> datetime:
 # ---------------------------------------------------------------------------
 # 純粋関数(ユニットテスト対象)
 # ---------------------------------------------------------------------------
+
+
+def apply_local_result(state: str, summary: dict, result: dict | None):
+    """常時稼働機の実行結果を反映する。(ジョブの状態, 分類) を返す。
+
+    収集ログの件数が一致していても、その後の保存が時間切れになることがあるため、
+    実行全体の結果が ok でなければ ERROR にする。
+    """
+    if result is None:
+        return state, summary
+    if result.get("status") != "ok":
+        summary = {
+            **summary,
+            "outcome": OUTCOME_ERROR,
+            "errors": max(summary.get("errors", 0), 1),
+        }
+    return STATE_MINI, summary
+
+
+def latest_local_results(entries: list[dict]) -> dict[str, dict]:
+    """ジョブ名ごとの、最新の実行結果。"""
+    latest: dict[str, dict] = {}
+    for entry in sorted(entries, key=lambda e: _parse_ts(e["timestamp"])):
+        payload = entry.get("jsonPayload") or {}
+        if payload.get("event") == "result" and payload.get("job"):
+            latest[payload["job"]] = payload
+    return latest
 
 
 def parse_event(entry: dict) -> dict | None:
@@ -302,7 +333,7 @@ def exit_code(
     for state, summary in rows:
         if state == "PAUSED":
             continue
-        if state != "ENABLED":  # ジョブが存在しない・想定外の状態
+        if state not in ("ENABLED", STATE_MINI):  # ジョブが存在しない・想定外の状態
             return 1
         if summary["outcome"] in problems:
             return 1
@@ -367,6 +398,17 @@ def fetch_events(hours: int) -> list[dict | None]:
     return [parse_event(e) for e in entries]
 
 
+def fetch_local_results(hours: int) -> dict[str, dict]:
+    flt = (
+        f'logName="projects/{PROJECT}/logs/{MINI_RESULT_LOG_NAME}" '
+        'AND jsonPayload.event="result"'
+    )
+    entries = _gcloud_json(
+        ["logging", "read", flt, f"--freshness={hours}h", f"--limit={LOG_LIMIT}"]
+    )
+    return latest_local_results(entries)
+
+
 def job_name(class_no: str, task: str) -> str:
     return f"carewell-class{class_no}-task{'01' if task == '課題①' else '02'}"
 
@@ -392,6 +434,7 @@ def main() -> int:
     try:
         states = fetch_job_states()
         events = fetch_events(args.hours)
+        local = fetch_local_results(args.hours)
     except Exception as e:  # noqa: BLE001 取得失敗は「問題なし」にしない
         print(f"[取得失敗] {type(e).__name__}: {str(e)[:200]}")
         return 2
@@ -403,6 +446,9 @@ def main() -> int:
         for task in tasks:
             state = states.get(job_name(cn, task), "(ジョブなし)")
             summary = summarize(events, cn, task, now)
+            state, summary = apply_local_result(
+                state, summary, local.get(job_name(cn, task))
+            )
             rows.append((state, summary))
             print(render_row(cn, task, state, summary))
     unattributed, latest = count_unattributed_errors(events)

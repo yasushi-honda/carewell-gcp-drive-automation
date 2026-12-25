@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, "src")
 
+from scripts import check_collection_status as status  # noqa: E402
 from scripts.local_collector import run_cycle, run_job  # noqa: E402
 
 CLASS_03 = "令和8年度 デジタル中核人材養成研修 №03"
@@ -289,6 +290,52 @@ class TestStopRules:
         with run_cycle.exclusive_lock(tmp_path) as first:
             with run_cycle.exclusive_lock(tmp_path) as second:
                 assert first and not second
+
+
+def test_not_found_is_retried_once_before_it_counts(tmp_path):
+    results = iter(
+        [{"status": "failed", "outcome": "NOT_FOUND"}, {"status": "ok"}]
+        + [{"status": "ok"}] * 18
+    )
+    events = []
+    run_cycle.run_cycle(
+        run_cycle.select_jobs(_all_jobs()),
+        tmp_path,
+        lambda job, work_dir: next(results),
+        events.append,
+    )
+    assert sum(e["event"] == "retry" for e in events) == 1
+    assert [e["status"] for e in events if e["event"] == "result"] == ["ok"] * 19
+    assert next(results, None) is None
+
+
+class TestStatusScript:
+    OK = {"outcome": "OK", "errors": 0}
+
+    def test_local_failure_overrides_a_verified_count(self):
+        state, summary = status.apply_local_result(
+            "PAUSED", self.OK, {"status": "failed", "outcome": "TIMEOUT"}
+        )
+        assert state == status.STATE_MINI
+        assert status.exit_code([(state, summary)]) == 1
+
+    def test_local_success_is_evaluated_and_passes(self):
+        state, summary = status.apply_local_result("PAUSED", self.OK, {"status": "ok"})
+        assert state == status.STATE_MINI
+        assert status.exit_code([(state, summary)]) == 0
+
+    def test_job_without_local_result_keeps_its_state(self):
+        assert status.apply_local_result("PAUSED", self.OK, None) == ("PAUSED", self.OK)
+
+    def test_latest_result_per_job_wins(self):
+        def entry(second, result_status):
+            return {
+                "timestamp": f"2026-12-26T00:00:0{second}Z",
+                "jsonPayload": {"event": "result", "job": "j", "status": result_status},
+            }
+
+        entries = [entry(2, "ok"), entry(1, "failed")]
+        assert status.latest_local_results(entries)["j"]["status"] == "ok"
 
 
 def test_child_uses_the_browser_and_key_in_home(tmp_path):
