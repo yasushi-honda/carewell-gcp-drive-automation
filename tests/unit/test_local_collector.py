@@ -350,7 +350,9 @@ def test_outer_failure_is_reported():
 
     with pytest.raises(OSError):
         run_cycle.guarded(work, events.append)
-    assert events == [{"event": "crashed", "error_type": "OSError"}]
+    assert events == [
+        {"event": "crashed", "reason": "OSError", "since": "-", "error_type": "OSError"}
+    ]
 
 
 def test_leftover_403_flag_halts(tmp_path):
@@ -459,7 +461,11 @@ class TestStopIsDurable:
             lambda job: next(answers),
         )
         assert len(calls) == 1
-        assert events[-1] == {"event": "aborted", "reason": "scheduler_changed"}
+        assert events[-1] == {
+            "event": "aborted",
+            "reason": "scheduler_changed",
+            "since": "-",
+        }
 
     def test_403_flag_stops_the_child_without_waiting(self, tmp_path):
         code = (
@@ -746,3 +752,10 @@ def test_empty_halt_file_is_not_reported_as_running(tmp_path):
     (tmp_path / "HALT").touch()
     run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
     assert _digest(tmp_path, 8)[0]["halt"] == "理由なし"
+
+
+def test_halt_removed_while_building_the_digest_is_not_a_crash(tmp_path, monkeypatch):
+    run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+    # 存在確認の直後に、運用者が HALT を消した状態
+    monkeypatch.setattr(run_cycle.Path, "exists", lambda self: True)
+    assert _digest(tmp_path, 8)[0]["halt"] == "なし"

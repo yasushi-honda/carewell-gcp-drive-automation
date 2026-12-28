@@ -244,10 +244,10 @@ def send_daily_digest(work_dir: Path, emit, now: datetime) -> None:
     today = local.date().isoformat()
     if local.hour < DIGEST_HOUR_JST or state["last_date"] == today:
         return
-    halt_file = work_dir / "HALT"
-    halt = None
-    if halt_file.exists():
-        halt = halt_file.read_text(encoding="utf-8").strip() or "理由なし"
+    try:
+        halt = (work_dir / "HALT").read_text(encoding="utf-8").strip() or "理由なし"
+    except FileNotFoundError:
+        halt = None
     jobs = sorted(state["jobs"].items())
     if jobs or (halt or "").startswith("manual"):
         event = {
@@ -318,7 +318,8 @@ def run_cycle(
             report({"event": "interrupted", "error_type": type(e).__name__})
             return
         if not allowed:
-            report({"event": "aborted", "reason": "scheduler_changed"})
+            # 即時通知が抽出する event・reason・since は、停止の記録すべてに持たせる
+            report({"event": "aborted", "reason": "scheduler_changed", "since": "-"})
             return
         result = run_one(job, work_dir)
         if result.get("outcome") == OUTCOME_NOT_FOUND:
@@ -465,7 +466,8 @@ def guarded(work, emit) -> None:
     try:
         work()
     except Exception as e:  # noqa: BLE001 原文は送らない
-        emit({"event": "crashed", "error_type": type(e).__name__})
+        name = type(e).__name__
+        emit({"event": "crashed", "reason": name, "since": "-", "error_type": name})
         raise
 
 

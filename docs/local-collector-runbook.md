@@ -68,7 +68,16 @@ gcloud monitoring policies update <ポリシーの name> --project=carewell-auto
 旧「失敗・停止」から切り替える手順(上の作成ループは使わない。生存の通知が二重になる):
 
 1. コードを常時稼働機に反映する(5章)
-2. `mini-collector-digest-alert-policy.json` を `policies create` で作る
+2. まとめの通知を、通知先を指定して作る(指定しないと誰にも届かない)
+
+   ```bash
+   CH=$(gcloud monitoring policies list --project=carewell-automation \
+     --filter="displayName='carewell-file-collector エラー検知'" --format='value(notificationChannels[0])')
+   gcloud monitoring policies create --project=carewell-automation \
+     --policy-from-file=scripts/monitoring/mini-collector-digest-alert-policy.json \
+     --notification-channels="$CH"
+   ```
+
 3. 旧「収集(常時稼働機)の失敗・停止」を、`mini-collector-halt-alert-policy.json` で上の `update` により置き換える
 
 失敗まとめは常時稼働機のコードが送る。コードの反映より先に通知を切り替えると、単発の失敗が届かない。
