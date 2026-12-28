@@ -350,7 +350,9 @@ def test_outer_failure_is_reported():
 
     with pytest.raises(OSError):
         run_cycle.guarded(work, events.append)
-    assert events == [{"event": "crashed", "error_type": "OSError"}]
+    assert events == [
+        {"event": "crashed", "reason": "OSError", "since": "-", "error_type": "OSError"}
+    ]
 
 
 def test_leftover_403_flag_halts(tmp_path):
@@ -459,7 +461,11 @@ class TestStopIsDurable:
             lambda job: next(answers),
         )
         assert len(calls) == 1
-        assert events[-1] == {"event": "aborted", "reason": "scheduler_changed"}
+        assert events[-1] == {
+            "event": "aborted",
+            "reason": "scheduler_changed",
+            "since": "-",
+        }
 
     def test_403_flag_stops_the_child_without_waiting(self, tmp_path):
         code = (
@@ -576,3 +582,261 @@ def test_child_receives_the_environment(tmp_path):
         env=run_cycle.CHILD_ENV,
     )
     assert result == {"status": "1"}
+
+
+def _jst(hour, day=28):
+    return datetime(2026, 12, day, hour, tzinfo=run_cycle.JST)
+
+
+def _digest(tmp_path, hour, day=28):
+    events = []
+    run_cycle.send_daily_digest(tmp_path, events.append, _jst(hour, day))
+    return events
+
+
+class TestDailyDigest:
+    def test_recovered_and_unrecovered_failures_are_counted(self, tmp_path):
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "ok")
+        run_cycle.record_for_digest(tmp_path, "carewell-class09-task01", "failed")
+        run_cycle.record_for_digest(tmp_path, "carewell-class09-task01", "maintenance")
+        assert _digest(tmp_path, 8) == [
+            {
+                "event": "daily_digest",
+                "failed": "3",
+                "unrecovered": "1",
+                "halt": "なし",
+                "jobs": "class01-task02×1, class09-task01×2(未回復)",
+            }
+        ]
+
+    def test_not_sent_before_eight(self, tmp_path):
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+        assert _digest(tmp_path, 7) == []
+        assert len(_digest(tmp_path, 8)) == 1
+
+    def test_sent_once_a_day_and_later_failures_wait(self, tmp_path):
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+        assert len(_digest(tmp_path, 8)) == 1
+        run_cycle.record_for_digest(tmp_path, "carewell-class02-task01", "failed")
+        assert _digest(tmp_path, 12) == []
+        [event] = _digest(tmp_path, 8, day=29)
+        assert event["jobs"] == "class02-task01×1(未回復)"
+
+    def test_nothing_to_report_sends_nothing_that_day(self, tmp_path):
+        assert _digest(tmp_path, 8) == []
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+        assert _digest(tmp_path, 9) == []
+
+    def test_manual_halt_is_reported_even_without_failures(self, tmp_path):
+        (tmp_path / "HALT").write_text("manual\n", encoding="utf-8")
+        [event] = _digest(tmp_path, 8)
+        assert (event["halt"], event["failed"], event["jobs"]) == ("manual", "0", "")
+
+    def test_automatic_halt_alone_is_left_to_the_immediate_alert(self, tmp_path):
+        (tmp_path / "HALT").write_text("portal_forbidden", encoding="utf-8")
+        assert _digest(tmp_path, 8) == []
+
+    def test_send_failure_keeps_the_counts_for_the_next_cycle(self, tmp_path):
+        def broken(event):
+            raise ConnectionError("logging down")
+
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+        run_cycle.send_daily_digest(tmp_path, broken, _jst(8))
+        assert len(_digest(tmp_path, 9)) == 1
+
+    def test_broken_state_file_does_not_stop_the_collector(self, tmp_path):
+        (tmp_path / "digest.json").write_text("{", encoding="utf-8")
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+        [event] = _digest(tmp_path, 8)
+        assert event["failed"] == "1"
+        assert "集計が壊れ" in event["jobs"]
+        assert _digest(tmp_path, 8, day=29) == []
+
+    def test_cycle_records_each_result(self, tmp_path):
+        _cycle(tmp_path, ["failed"] + ["ok"] * 18)
+        [event] = _digest(tmp_path, 8)
+        assert event["failed"] == "1"
+
+    def test_digest_itself_is_not_an_error(self):
+        assert run_cycle.severity_of({"event": "daily_digest"}) == "INFO"
+
+
+def _policy(name):
+    path = run_cycle.PROJECT_ROOT / f"scripts/monitoring/{name}"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_immediate_alert_matches_only_stopped_states():
+    policy = _policy("mini-collector-halt-alert-policy.json")
+    log_filter = policy["conditions"][0]["conditionMatchedLog"]["filter"]
+    assert 'jsonPayload.event=("halted" OR "crashed" OR "aborted")' in log_filter
+    assert 'NOT jsonPayload.reason=~"^manual"' in log_filter
+    assert "severity" not in log_filter
+
+
+def test_digest_alert_uses_only_fields_the_collector_sends(tmp_path):
+    condition = _policy("mini-collector-digest-alert-policy.json")["conditions"][0]
+    matched = condition["conditionMatchedLog"]
+    assert 'jsonPayload.event="daily_digest"' in matched["filter"]
+    run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+    [event] = _digest(tmp_path, 8)
+    for key, extractor in matched["labelExtractors"].items():
+        assert extractor == f"EXTRACT(jsonPayload.{key})"
+        assert key in event
+
+
+def test_each_stop_has_its_own_identity_and_reminders_share_it(tmp_path):
+    _, first = _cycle(tmp_path, ["forbidden"])
+    _, reminder = _cycle(tmp_path, [])
+    assert first[-1]["since"] == reminder[-1]["since"]
+    (tmp_path / "HALT").unlink()
+    time.sleep(1.1)
+    _, second = _cycle(tmp_path, ["forbidden"])
+    assert second[-1]["since"] != first[-1]["since"]
+
+
+def test_immediate_alert_separates_stops_by_labels():
+    condition = _policy("mini-collector-halt-alert-policy.json")["conditions"][0]
+    extractors = condition["conditionMatchedLog"]["labelExtractors"]
+    assert set(extractors) == {"event", "reason", "since"}
+
+
+def test_unreadable_scheduler_is_left_to_the_digest(tmp_path):
+    def unreadable(job):
+        raise ConnectionError("temporary")
+
+    run, calls = _runner([])
+    events = []
+    run_cycle.run_cycle(
+        run_cycle.select_jobs(_all_jobs()), tmp_path, run, events.append, unreadable
+    )
+    assert calls == []
+    assert events[-1] == {"event": "interrupted", "error_type": "ConnectionError"}
+    assert _digest(tmp_path, 8)[0]["failed"] == "1"
+
+
+def test_scheduler_fetch_is_retried(monkeypatch):
+    answers = iter([ConnectionError("temporary"), _all_jobs()])
+
+    def fetch_once():
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(run_cycle, "_fetch_scheduler_jobs_once", fetch_once)
+    monkeypatch.setattr(run_cycle.time, "sleep", lambda s: None)
+    assert len(run_cycle.fetch_scheduler_jobs()) == len(_all_jobs())
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"last_date": null, "jobs": {"carewell-class01-task01": {}}}',
+        '{"last_date": null, "jobs": [1]}',
+    ],
+)
+def test_malformed_digest_state_is_discarded(tmp_path, content):
+    (tmp_path / "digest.json").write_text(content, encoding="utf-8")
+    assert "集計が壊れ" in _digest(tmp_path, 8)[0]["jobs"]
+
+
+def test_digest_io_error_does_not_stop_the_cycle(tmp_path):
+    (tmp_path / "digest.json.new").mkdir()
+    calls, events = _cycle(tmp_path, ["forbidden"])
+    assert len(calls) == 1
+    assert events[-1]["event"] == "halted"
+    assert _digest(tmp_path, 8) == []
+
+
+def test_empty_halt_file_is_not_reported_as_running(tmp_path):
+    (tmp_path / "HALT").touch()
+    run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+    assert _digest(tmp_path, 8)[0]["halt"] == "理由なし"
+
+
+def test_halt_removed_while_building_the_digest_is_not_a_crash(tmp_path, monkeypatch):
+    run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+    # 存在確認の直後に、運用者が HALT を消した状態
+    monkeypatch.setattr(run_cycle.Path, "exists", lambda self: True)
+    assert _digest(tmp_path, 8)[0]["halt"] == "なし"
+
+
+def test_digest_shows_why_each_job_failed_even_after_recovery(tmp_path):
+    results = iter(
+        [{"status": "failed", "outcome": "TIMEOUT"}, {"status": "maintenance"}]
+    )
+    run_cycle.run_cycle(
+        run_cycle.select_jobs(_all_jobs()),
+        tmp_path,
+        lambda job, work_dir: next(results),
+        lambda e: None,
+    )
+    run_cycle.record_for_digest(tmp_path, "carewell-class01-task01", "ok")
+    jobs = _digest(tmp_path, 8)[0]["jobs"]
+    assert jobs == "class01-task01×1 TIMEOUT, class01-task02×1 メンテナンス(未回復)"
+
+
+def test_scheduler_check_raises_when_unreadable(monkeypatch):
+    def unreadable():
+        raise ConnectionError("temporary")
+
+    monkeypatch.setattr(run_cycle, "fetch_scheduler_jobs", unreadable)
+    with pytest.raises(ConnectionError):
+        run_cycle._scheduler_still_paused({})
+
+
+def test_scheduler_check_is_false_when_a_job_was_resumed(monkeypatch):
+    jobs = _all_jobs()
+    selected = run_cycle.select_jobs(jobs)[0]
+    monkeypatch.setattr(run_cycle, "fetch_scheduler_jobs", lambda: jobs)
+    assert run_cycle._scheduler_still_paused(selected)
+    jobs[0]["state"] = "ENABLED"
+    assert not run_cycle._scheduler_still_paused(selected)
+
+
+def test_digest_is_sent_even_when_job_definitions_cannot_be_read(tmp_path, monkeypatch):
+    events = []
+
+    def unreadable():
+        raise ConnectionError("temporary")
+
+    logger = MagicMock()
+    logger.log_struct.side_effect = lambda payload, severity: events.append(
+        payload["event"]
+    )
+    client = MagicMock()
+    client.return_value.logger.return_value = logger
+    monkeypatch.setattr("google.cloud.logging.Client", client)
+    monkeypatch.setattr(run_cycle, "fetch_scheduler_jobs", unreadable)
+    monkeypatch.setattr(run_cycle, "child_env", lambda home: {})
+    monkeypatch.setattr(run_cycle.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(
+        run_cycle,
+        "send_daily_digest",
+        lambda work_dir, emit, now: emit({"event": "daily_digest"}),
+    )
+    monkeypatch.setattr(sys, "argv", ["run_cycle", "--work-dir", str(tmp_path)])
+    with pytest.raises(ConnectionError):
+        run_cycle.main()
+    assert events == ["daily_digest", "crashed"]
+
+
+def test_halted_record_carries_every_label_and_the_reason(tmp_path):
+    condition = _policy("mini-collector-halt-alert-policy.json")["conditions"][0]
+    labels = set(condition["conditionMatchedLog"]["labelExtractors"])
+    _, events = _cycle(tmp_path, ["forbidden"])
+    assert events[-1]["reason"] == "portal_forbidden"
+    assert labels <= set(events[-1])
+    (tmp_path / "HALT").write_text("manual\n", encoding="utf-8")
+    _, events = _cycle(tmp_path, [])
+    assert events[-1]["reason"].startswith("manual")
+
+
+def test_interrupted_cycle_is_a_problem_for_the_status_script():
+    events = [
+        {"timestamp": f"2026-12-26T00:00:0{i}Z", "jsonPayload": {"event": name}}
+        for i, name in enumerate(["result", "interrupted"])
+    ]
+    assert "interrupted" in status.local_problem(events, ["MINI"])
