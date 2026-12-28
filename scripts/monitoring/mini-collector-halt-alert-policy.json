@@ -1,0 +1,23 @@
+{
+  "displayName": "carewell 収集(常時稼働機)の自動停止",
+  "documentation": {
+    "subject": "🛑【carewell】常時稼働機の収集が自動停止しました（要対応）",
+    "content": "自動停止、または周回の中断が記録されました。収集が進んでいない可能性があります。停止が続く間は6時間ごとに再通知します。\n\n結果の確認と解除は docs/local-collector-runbook.md を参照してください。元の記録は件数と状態だけで、受講者の氏名は含みません。",
+    "mimeType": "text/markdown"
+  },
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "mini collector stopped",
+      "conditionMatchedLog": {
+        "filter": "logName=\"projects/carewell-automation/logs/carewell-mini-result\" AND jsonPayload.event=(\"halted\" OR \"crashed\" OR \"aborted\") AND NOT jsonPayload.reason=~\"^manual\""
+      }
+    }
+  ],
+  "alertStrategy": {
+    "notificationRateLimit": {
+      "period": "21600s"
+    },
+    "autoClose": "7200s"
+  }
+}

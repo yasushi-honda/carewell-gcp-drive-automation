@@ -12,6 +12,10 @@
 使い方:
   python scripts/local_collector/run_cycle.py --work-dir DIR            # 全件
   python scripts/local_collector/run_cycle.py --work-dir DIR --only <ジョブ名>
+
+通知の規則(ポリシーは scripts/monitoring/mini-collector-*.json):
+- 自動停止・周回の中断はすぐ通知する
+- ジョブの単発の失敗は work-dir に貯め、08:00(JST)以降の最初の起動で1日1回まとめて送る
 """
 
 import argparse
@@ -26,7 +30,7 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -43,6 +47,9 @@ EVENT_LOG_NAME = "carewell-mini-result"
 JOB_TIMEOUT_SEC = 3000  # Cloud Run のリクエストのタイムアウトと同じ
 POLL_SEC = 0.5
 MAX_CONSECUTIVE_FAILURES = 3
+JST = timezone(timedelta(hours=9))
+DIGEST_HOUR_JST = 8
+DIGEST_FILE = "digest.json"
 CHILD_ENV = {
     "GCP_PROJECT": PROJECT,
     "GOOGLE_CLOUD_PROJECT": PROJECT,
@@ -186,6 +193,70 @@ def run_child(
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _load_digest(work_dir: Path) -> dict:
+    """まとめ待ちの失敗を読む。無い・壊れている場合は空から始める。"""
+    try:
+        state = json.loads((work_dir / DIGEST_FILE).read_text(encoding="utf-8"))
+        return {"last_date": state["last_date"], "jobs": dict(state["jobs"])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"last_date": None, "jobs": {}}
+
+
+def _save_digest(work_dir: Path, state: dict) -> None:
+    tmp = work_dir / f"{DIGEST_FILE}.new"
+    tmp.write_text(json.dumps(state), encoding="utf-8")
+    os.replace(tmp, work_dir / DIGEST_FILE)
+
+
+def record_for_digest(work_dir: Path, job_id: str, status: str) -> None:
+    """失敗を数える。後で成功したら「回復」にする。"""
+    state = _load_digest(work_dir)
+    entry = state["jobs"].get(job_id)
+    if status != "ok":
+        count = entry["count"] + 1 if entry else 1
+        state["jobs"][job_id] = {"count": count, "recovered": False}
+    elif entry:
+        entry["recovered"] = True
+    else:
+        return
+    _save_digest(work_dir, state)
+
+
+def send_daily_digest(work_dir: Path, emit, now: datetime) -> None:
+    """前回のまとめ以降の失敗を、1日1回だけ送る。
+
+    送るものがなければ何も送らない。送信に失敗したら、次の起動でもう一度送る。
+    自動停止はすぐ通知されるので、手動の停止だけをまとめの対象にする。
+    """
+    local = now.astimezone(JST)
+    state = _load_digest(work_dir)
+    today = local.date().isoformat()
+    if local.hour < DIGEST_HOUR_JST or state["last_date"] == today:
+        return
+    halt_file = work_dir / "HALT"
+    halt = halt_file.read_text(encoding="utf-8").strip() if halt_file.exists() else None
+    jobs = sorted(state["jobs"].items())
+    if jobs or (halt or "").startswith("manual"):
+        event = {
+            "event": "daily_digest",
+            # 通知の件名に入れるため、値は文字列にする
+            "failed": str(sum(e["count"] for _, e in jobs)),
+            "unrecovered": str(sum(not e["recovered"] for _, e in jobs)),
+            "halt": halt or "なし",
+            "jobs": ", ".join(
+                f"{name.removeprefix('carewell-')}×{e['count']}"
+                + ("" if e["recovered"] else "(未回復)")
+                for name, e in jobs
+            ),
+        }
+        try:
+            emit(event)
+        except Exception as e:  # noqa: BLE001 まとめの失敗で収集を止めない
+            print(f"まとめの送信に失敗しました: {type(e).__name__}", file=sys.stderr)
+            return
+    _save_digest(work_dir, {"last_date": today, "jobs": {}})
+
+
 def run_cycle(
     jobs: list[dict], work_dir: Path, run_one, emit, still_allowed=lambda job: True
 ) -> None:
@@ -239,6 +310,7 @@ def run_cycle(
             halt.write_text(reason, encoding="utf-8")
             failures = 0  # HALTを消せば、数え直して再開する
         state_file.write_text(json.dumps({"failures": failures}), encoding="utf-8")
+        record_for_digest(work_dir, job["name"], status)
         report({"event": "result", "job": job["name"], **result})
         report({"event": "alive"})
         if reason:
@@ -335,7 +407,7 @@ def _exit_on_signal(signum, frame):
 
 
 def severity_of(event: dict) -> str:
-    """通知の対象(ERROR)かどうか。"""
+    """ログの重大度。どれを通知するかは、監視ポリシーのフィルタで決める。"""
     if event["event"] in ("halted", "aborted", "crashed"):
         return "ERROR"
     return "ERROR" if event.get("status") not in (None, "ok") else "INFO"
@@ -396,6 +468,8 @@ def main() -> int:
         (args.work_dir / "body.json").unlink(missing_ok=True)
 
         def work() -> None:
+            # ジョブの定義が読めない場合も、まとめは送る
+            send_daily_digest(args.work_dir, emit, datetime.now(timezone.utc))
             jobs = select_jobs(fetch_scheduler_jobs())
             if args.only:
                 jobs = [j for j in jobs if j["name"] == args.only]

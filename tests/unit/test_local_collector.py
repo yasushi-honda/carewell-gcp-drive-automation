@@ -576,3 +576,103 @@ def test_child_receives_the_environment(tmp_path):
         env=run_cycle.CHILD_ENV,
     )
     assert result == {"status": "1"}
+
+
+def _jst(hour, day=28):
+    return datetime(2026, 12, day, hour, tzinfo=run_cycle.JST)
+
+
+def _digest(tmp_path, hour, day=28):
+    events = []
+    run_cycle.send_daily_digest(tmp_path, events.append, _jst(hour, day))
+    return events
+
+
+class TestDailyDigest:
+    def test_recovered_and_unrecovered_failures_are_counted(self, tmp_path):
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "ok")
+        run_cycle.record_for_digest(tmp_path, "carewell-class09-task01", "failed")
+        run_cycle.record_for_digest(tmp_path, "carewell-class09-task01", "maintenance")
+        assert _digest(tmp_path, 8) == [
+            {
+                "event": "daily_digest",
+                "failed": "3",
+                "unrecovered": "1",
+                "halt": "なし",
+                "jobs": "class01-task02×1, class09-task01×2(未回復)",
+            }
+        ]
+
+    def test_not_sent_before_eight(self, tmp_path):
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+        assert _digest(tmp_path, 7) == []
+        assert len(_digest(tmp_path, 8)) == 1
+
+    def test_sent_once_a_day_and_later_failures_wait(self, tmp_path):
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+        assert len(_digest(tmp_path, 8)) == 1
+        run_cycle.record_for_digest(tmp_path, "carewell-class02-task01", "failed")
+        assert _digest(tmp_path, 12) == []
+        [event] = _digest(tmp_path, 8, day=29)
+        assert event["jobs"] == "class02-task01×1(未回復)"
+
+    def test_nothing_to_report_sends_nothing_that_day(self, tmp_path):
+        assert _digest(tmp_path, 8) == []
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+        assert _digest(tmp_path, 9) == []
+
+    def test_manual_halt_is_reported_even_without_failures(self, tmp_path):
+        (tmp_path / "HALT").write_text("manual\n", encoding="utf-8")
+        [event] = _digest(tmp_path, 8)
+        assert (event["halt"], event["failed"], event["jobs"]) == ("manual", "0", "")
+
+    def test_automatic_halt_alone_is_left_to_the_immediate_alert(self, tmp_path):
+        (tmp_path / "HALT").write_text("portal_forbidden", encoding="utf-8")
+        assert _digest(tmp_path, 8) == []
+
+    def test_send_failure_keeps_the_counts_for_the_next_cycle(self, tmp_path):
+        def broken(event):
+            raise ConnectionError("logging down")
+
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+        run_cycle.send_daily_digest(tmp_path, broken, _jst(8))
+        assert len(_digest(tmp_path, 9)) == 1
+
+    def test_broken_state_file_does_not_stop_the_collector(self, tmp_path):
+        (tmp_path / "digest.json").write_text("{", encoding="utf-8")
+        assert _digest(tmp_path, 8) == []
+        run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+        assert len(_digest(tmp_path, 8, day=29)) == 1
+
+    def test_cycle_records_each_result(self, tmp_path):
+        _cycle(tmp_path, ["failed"] + ["ok"] * 18)
+        [event] = _digest(tmp_path, 8)
+        assert event["failed"] == "1"
+
+    def test_digest_itself_is_not_an_error(self):
+        assert run_cycle.severity_of({"event": "daily_digest"}) == "INFO"
+
+
+def _policy(name):
+    path = run_cycle.PROJECT_ROOT / f"scripts/monitoring/{name}"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_immediate_alert_matches_only_stopped_states():
+    policy = _policy("mini-collector-halt-alert-policy.json")
+    log_filter = policy["conditions"][0]["conditionMatchedLog"]["filter"]
+    assert 'jsonPayload.event=("halted" OR "crashed" OR "aborted")' in log_filter
+    assert 'NOT jsonPayload.reason=~"^manual"' in log_filter
+    assert "severity" not in log_filter
+
+
+def test_digest_alert_uses_only_fields_the_collector_sends(tmp_path):
+    condition = _policy("mini-collector-digest-alert-policy.json")["conditions"][0]
+    matched = condition["conditionMatchedLog"]
+    assert 'jsonPayload.event="daily_digest"' in matched["filter"]
+    run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
+    [event] = _digest(tmp_path, 8)
+    for key, extractor in matched["labelExtractors"].items():
+        assert extractor == f"EXTRACT(jsonPayload.{key})"
+        assert key in event
