@@ -197,8 +197,12 @@ def _load_digest(work_dir: Path) -> dict:
     """まとめ待ちの失敗を読む。無い・壊れている場合は空から始める。"""
     try:
         state = json.loads((work_dir / DIGEST_FILE).read_text(encoding="utf-8"))
-        return {"last_date": state["last_date"], "jobs": dict(state["jobs"])}
-    except (OSError, ValueError, KeyError, TypeError):
+        jobs = {
+            name: {"count": int(e["count"]), "recovered": bool(e["recovered"])}
+            for name, e in state["jobs"].items()
+        }
+        return {"last_date": state["last_date"], "jobs": jobs}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {"last_date": None, "jobs": {}}
 
 
@@ -219,7 +223,14 @@ def record_for_digest(work_dir: Path, job_id: str, status: str) -> None:
         entry["recovered"] = True
     else:
         return
-    _save_digest(work_dir, state)
+    _try_save_digest(work_dir, state)
+
+
+def _try_save_digest(work_dir: Path, state: dict) -> None:
+    try:
+        _save_digest(work_dir, state)
+    except OSError as e:
+        print(f"まとめの保存に失敗しました: {type(e).__name__}", file=sys.stderr)
 
 
 def send_daily_digest(work_dir: Path, emit, now: datetime) -> None:
@@ -234,7 +245,9 @@ def send_daily_digest(work_dir: Path, emit, now: datetime) -> None:
     if local.hour < DIGEST_HOUR_JST or state["last_date"] == today:
         return
     halt_file = work_dir / "HALT"
-    halt = halt_file.read_text(encoding="utf-8").strip() if halt_file.exists() else None
+    halt = None
+    if halt_file.exists():
+        halt = halt_file.read_text(encoding="utf-8").strip() or "理由なし"
     jobs = sorted(state["jobs"].items())
     if jobs or (halt or "").startswith("manual"):
         event = {
@@ -254,7 +267,7 @@ def send_daily_digest(work_dir: Path, emit, now: datetime) -> None:
         except Exception as e:  # noqa: BLE001 まとめの失敗で収集を止めない
             print(f"まとめの送信に失敗しました: {type(e).__name__}", file=sys.stderr)
             return
-    _save_digest(work_dir, {"last_date": today, "jobs": {}})
+    _try_save_digest(work_dir, {"last_date": today, "jobs": {}})
 
 
 def run_cycle(
@@ -273,9 +286,19 @@ def run_cycle(
         except Exception as e:  # noqa: BLE001 記録の失敗で停止の判断を崩さない
             print(f"記録の送信に失敗しました: {type(e).__name__}", file=sys.stderr)
 
+    def report_halted() -> None:
+        # since は停止ごとに変わり、同じ停止の再通知では変わらない
+        report(
+            {
+                "event": "halted",
+                "reason": halt.read_text(encoding="utf-8"),
+                "since": str(int(halt.stat().st_mtime)),
+            }
+        )
+
     report({"event": "alive"})
     if halt.exists():
-        report({"event": "halted", "reason": halt.read_text(encoding="utf-8")})
+        report_halted()
         return
     try:
         failures = json.loads(state_file.read_text(encoding="utf-8"))["failures"]
@@ -284,10 +307,17 @@ def run_cycle(
 
     for job in jobs:
         if halt.exists():
-            report({"event": "halted", "reason": halt.read_text(encoding="utf-8")})
+            report_halted()
             return
         # 周回は数時間かかるので、1件ごとにScheduler側が停止中のままかを確かめる
-        if not still_allowed(job):
+        try:
+            allowed = still_allowed(job)
+        except Exception as e:  # noqa: BLE001 確認できなければ実行しない
+            # 一時的な失敗はまとめに回す。続く場合は次の周回の開始時に crashed になる
+            record_for_digest(work_dir, job["name"], "failed")
+            report({"event": "interrupted", "error_type": type(e).__name__})
+            return
+        if not allowed:
             report({"event": "aborted", "reason": "scheduler_changed"})
             return
         result = run_one(job, work_dir)
@@ -314,12 +344,17 @@ def run_cycle(
         report({"event": "result", "job": job["name"], **result})
         report({"event": "alive"})
         if reason:
-            report({"event": "halted", "reason": reason})
+            report_halted()
         if reason or status == "maintenance":
             return
 
 
 def fetch_scheduler_jobs() -> list[dict]:
+    """一時的な失敗は再試行する。"""
+    return with_retry(_fetch_scheduler_jobs_once)
+
+
+def _fetch_scheduler_jobs_once() -> list[dict]:
     from google.auth import default
     from google.auth.transport.requests import AuthorizedSession
 
@@ -376,9 +411,11 @@ def _child_runner(run_id: str):
 
 
 def _scheduler_still_paused(job: dict) -> bool:
+    """定義が変わっていれば False。読めない場合は例外を送出する(どちらも実行しない)。"""
+    scheduler_jobs = fetch_scheduler_jobs()
     try:
-        return any(j == job for j in select_jobs(fetch_scheduler_jobs()))
-    except Exception:  # noqa: BLE001 確認できなければ実行しない
+        return any(j == job for j in select_jobs(scheduler_jobs))
+    except Exception:  # noqa: BLE001 定義が想定と違えば実行しない
         return False
 
 
@@ -408,16 +445,15 @@ def _exit_on_signal(signum, frame):
 
 def severity_of(event: dict) -> str:
     """ログの重大度。どれを通知するかは、監視ポリシーのフィルタで決める。"""
-    if event["event"] in ("halted", "aborted", "crashed"):
+    if event["event"] in ("halted", "aborted", "crashed", "interrupted"):
         return "ERROR"
     return "ERROR" if event.get("status") not in (None, "ok") else "INFO"
 
 
-def with_retry(send, attempts: int = 3, wait: float = 5.0) -> None:
+def with_retry(send, attempts: int = 3, wait: float = 5.0):
     for attempt in range(1, attempts + 1):
         try:
-            send()
-            return
+            return send()
         except Exception:  # noqa: BLE001 最後の失敗は呼び出し元へ
             if attempt == attempts:
                 raise

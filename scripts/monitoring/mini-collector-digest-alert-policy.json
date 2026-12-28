@@ -1,7 +1,7 @@
 {
   "displayName": "carewell 収集(常時稼働機)の失敗まとめ",
   "documentation": {
-    "subject": "📋【carewell】収集まとめ: 失敗${log.extracted_label.failed}件・未回復${log.extracted_label.unrecovered}件・停止${log.extracted_label.halt}",
+    "subject": "📋【carewell】収集まとめ: 失敗${log.extracted_label.failed}回・未回復${log.extracted_label.unrecovered}ジョブ・停止${log.extracted_label.halt}",
     "content": "前回のまとめ以降の失敗です。\n\n対象: ${log.extracted_label.jobs}\n\n未回復は、失敗の後にまだ成功していないジョブの数です。停止が manual の場合は、手動の停止が続いています。\n\n結果の確認と解除は docs/local-collector-runbook.md を参照してください。元の記録は件数と状態だけで、受講者の氏名は含みません。",
     "mimeType": "text/markdown"
   },
