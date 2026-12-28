@@ -38,7 +38,7 @@
 | 通知 | 意味 | まず見るもの |
 |---|---|---|
 | 収集(常時稼働機)の自動停止 | 自動停止、Scheduler の再開による中断、周回全体の異常終了(手動の停止は除く)。すぐ届き、続く間は6時間ごと | 下の「結果を見る」と「4. 自動停止と解除」 |
-| 収集(常時稼働機)の失敗まとめ | 前回のまとめ以降の単発の失敗(メンテナンス画面や Scheduler の一時的な読み取り失敗を含む)と、手動の停止。08:00 JST 以降の最初の起動で1日1回。無ければ届かない | 件名の「未回復」が0でなければ、下の「結果を見る」 |
+| 収集(常時稼働機)の失敗まとめ | 前回のまとめ以降の単発の失敗(メンテナンス画面や Scheduler の一時的な読み取り失敗を含む)と、手動の停止。08:00 JST 以降の最初の起動で1日1回。無ければ届かない | 件名の「未回復」が0でなければ、下の「結果を見る」。0でも下の注意を読む |
 | 収集(常時稼働機)の生存記録なし | 90分以上記録がない | 電源、FileVault の解錠、ネットワーク、定期実行 |
 
 通知をはじめから作るとき(生存の確認には、ログベースの指標が先に要る):
@@ -61,8 +61,15 @@ done
 定義を直した既存の通知を更新するとき(ファイルの内容でポリシー全体が置き換わるため、通知先も指定する):
 
 ```bash
-gcloud monitoring policies update <ポリシーの name> --project=carewell-automation \
-  --policy-from-file=<定義ファイル> --set-notification-channels="$CH"
+CH=$(gcloud monitoring policies list --project=carewell-automation \
+  --filter="displayName='carewell-file-collector エラー検知'" --format='value(notificationChannels[0])')
+# 対象の現在の表示名を指定する(下は旧「失敗・停止」から切り替える場合)
+NAME=$(gcloud monitoring policies list --project=carewell-automation \
+  --filter="displayName='carewell 収集(常時稼働機)の失敗・停止'" --format='value(name)')
+# CH が空のまま実行すると通知先が外れるため、空なら止める
+gcloud monitoring policies update "${NAME:?対象のポリシーがありません}" --project=carewell-automation \
+  --policy-from-file=scripts/monitoring/mini-collector-halt-alert-policy.json \
+  --set-notification-channels="${CH:?通知先が取得できません}"
 ```
 
 旧「失敗・停止」から切り替える手順(上の作成ループは使わない。生存の通知が二重になる):
@@ -75,10 +82,15 @@ gcloud monitoring policies update <ポリシーの name> --project=carewell-auto
      --filter="displayName='carewell-file-collector エラー検知'" --format='value(notificationChannels[0])')
    gcloud monitoring policies create --project=carewell-automation \
      --policy-from-file=scripts/monitoring/mini-collector-digest-alert-policy.json \
-     --notification-channels="$CH"
+     --notification-channels="${CH:?通知先が取得できません}"
    ```
 
 3. 旧「収集(常時稼働機)の失敗・停止」を、`mini-collector-halt-alert-policy.json` で上の `update` により置き換える
+
+失敗まとめの本文は、ジョブごとに失敗の理由を示す。
+
+- 後で成功して「回復」になっても、`TIMEOUT` や提出記録シートへの追記の失敗は行が欠けたまま残りうる(4章の突合をする)
+- `メンテナンス`・`中断` は、そのジョブより後ろが実行されていない。何周も続いても即時の通知は出ないので、回数が多い場合はポータルと Scheduler を確認する
 
 失敗まとめは常時稼働機のコードが送る。コードの反映より先に通知を切り替えると、単発の失敗が届かない。
 

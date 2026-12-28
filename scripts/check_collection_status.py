@@ -417,7 +417,8 @@ def local_problem(entries: list[dict], states: list[str]) -> str | None:
     """常時稼働機が止まっていないか。問題があれば理由を返す。"""
     ordered = sorted(entries, key=lambda e: _parse_ts(e["timestamp"]))
     events = [(e.get("jsonPayload") or {}).get("event") for e in ordered]
-    stopped = [i for i, e in enumerate(events) if e in ("halted", "aborted", "crashed")]
+    stop_events = ("halted", "aborted", "crashed", "interrupted")
+    stopped = [i for i, e in enumerate(events) if e in stop_events]
     if stopped and "result" not in events[stopped[-1] :]:
         return f"常時稼働機が止まっています(最新の記録: {events[stopped[-1]]})"
     if "ENABLED" not in states and "result" not in events:

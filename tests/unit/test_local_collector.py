@@ -647,9 +647,11 @@ class TestDailyDigest:
 
     def test_broken_state_file_does_not_stop_the_collector(self, tmp_path):
         (tmp_path / "digest.json").write_text("{", encoding="utf-8")
-        assert _digest(tmp_path, 8) == []
         run_cycle.record_for_digest(tmp_path, "carewell-class01-task02", "failed")
-        assert len(_digest(tmp_path, 8, day=29)) == 1
+        [event] = _digest(tmp_path, 8)
+        assert event["failed"] == "1"
+        assert "集計が壊れ" in event["jobs"]
+        assert _digest(tmp_path, 8, day=29) == []
 
     def test_cycle_records_each_result(self, tmp_path):
         _cycle(tmp_path, ["failed"] + ["ok"] * 18)
@@ -737,7 +739,7 @@ def test_scheduler_fetch_is_retried(monkeypatch):
 )
 def test_malformed_digest_state_is_discarded(tmp_path, content):
     (tmp_path / "digest.json").write_text(content, encoding="utf-8")
-    assert _digest(tmp_path, 8) == []
+    assert "集計が壊れ" in _digest(tmp_path, 8)[0]["jobs"]
 
 
 def test_digest_io_error_does_not_stop_the_cycle(tmp_path):
@@ -759,3 +761,82 @@ def test_halt_removed_while_building_the_digest_is_not_a_crash(tmp_path, monkeyp
     # 存在確認の直後に、運用者が HALT を消した状態
     monkeypatch.setattr(run_cycle.Path, "exists", lambda self: True)
     assert _digest(tmp_path, 8)[0]["halt"] == "なし"
+
+
+def test_digest_shows_why_each_job_failed_even_after_recovery(tmp_path):
+    results = iter(
+        [{"status": "failed", "outcome": "TIMEOUT"}, {"status": "maintenance"}]
+    )
+    run_cycle.run_cycle(
+        run_cycle.select_jobs(_all_jobs()),
+        tmp_path,
+        lambda job, work_dir: next(results),
+        lambda e: None,
+    )
+    run_cycle.record_for_digest(tmp_path, "carewell-class01-task01", "ok")
+    jobs = _digest(tmp_path, 8)[0]["jobs"]
+    assert jobs == "class01-task01×1 TIMEOUT, class01-task02×1 メンテナンス(未回復)"
+
+
+def test_scheduler_check_raises_when_unreadable(monkeypatch):
+    def unreadable():
+        raise ConnectionError("temporary")
+
+    monkeypatch.setattr(run_cycle, "fetch_scheduler_jobs", unreadable)
+    with pytest.raises(ConnectionError):
+        run_cycle._scheduler_still_paused({})
+
+
+def test_scheduler_check_is_false_when_a_job_was_resumed(monkeypatch):
+    jobs = _all_jobs()
+    selected = run_cycle.select_jobs(jobs)[0]
+    monkeypatch.setattr(run_cycle, "fetch_scheduler_jobs", lambda: jobs)
+    assert run_cycle._scheduler_still_paused(selected)
+    jobs[0]["state"] = "ENABLED"
+    assert not run_cycle._scheduler_still_paused(selected)
+
+
+def test_digest_is_sent_even_when_job_definitions_cannot_be_read(tmp_path, monkeypatch):
+    events = []
+
+    def unreadable():
+        raise ConnectionError("temporary")
+
+    logger = MagicMock()
+    logger.log_struct.side_effect = lambda payload, severity: events.append(
+        payload["event"]
+    )
+    client = MagicMock()
+    client.return_value.logger.return_value = logger
+    monkeypatch.setattr("google.cloud.logging.Client", client)
+    monkeypatch.setattr(run_cycle, "fetch_scheduler_jobs", unreadable)
+    monkeypatch.setattr(run_cycle, "child_env", lambda home: {})
+    monkeypatch.setattr(run_cycle.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(
+        run_cycle,
+        "send_daily_digest",
+        lambda work_dir, emit, now: emit({"event": "daily_digest"}),
+    )
+    monkeypatch.setattr(sys, "argv", ["run_cycle", "--work-dir", str(tmp_path)])
+    with pytest.raises(ConnectionError):
+        run_cycle.main()
+    assert events == ["daily_digest", "crashed"]
+
+
+def test_halted_record_carries_every_label_and_the_reason(tmp_path):
+    condition = _policy("mini-collector-halt-alert-policy.json")["conditions"][0]
+    labels = set(condition["conditionMatchedLog"]["labelExtractors"])
+    _, events = _cycle(tmp_path, ["forbidden"])
+    assert events[-1]["reason"] == "portal_forbidden"
+    assert labels <= set(events[-1])
+    (tmp_path / "HALT").write_text("manual\n", encoding="utf-8")
+    _, events = _cycle(tmp_path, [])
+    assert events[-1]["reason"].startswith("manual")
+
+
+def test_interrupted_cycle_is_a_problem_for_the_status_script():
+    events = [
+        {"timestamp": f"2026-12-26T00:00:0{i}Z", "jsonPayload": {"event": name}}
+        for i, name in enumerate(["result", "interrupted"])
+    ]
+    assert "interrupted" in status.local_problem(events, ["MINI"])

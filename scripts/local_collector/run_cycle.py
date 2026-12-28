@@ -194,16 +194,28 @@ def run_child(
 
 
 def _load_digest(work_dir: Path) -> dict:
-    """まとめ待ちの失敗を読む。無い・壊れている場合は空から始める。"""
+    """まとめ待ちの失敗を読む。
+
+    壊れている・読めない場合は空から始め、失われたことを次のまとめで知らせる。
+    """
+    empty = {"last_date": None, "jobs": {}, "lost": False}
     try:
         state = json.loads((work_dir / DIGEST_FILE).read_text(encoding="utf-8"))
         jobs = {
-            name: {"count": int(e["count"]), "recovered": bool(e["recovered"])}
+            name: {
+                "count": int(e["count"]),
+                "recovered": bool(e["recovered"]),
+                "notes": [str(n) for n in e.get("notes", [])],
+            }
             for name, e in state["jobs"].items()
         }
-        return {"last_date": state["last_date"], "jobs": jobs}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {"last_date": None, "jobs": {}}
+        lost = bool(state.get("lost"))
+        return {"last_date": state["last_date"], "jobs": jobs, "lost": lost}
+    except FileNotFoundError:
+        return empty
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"まとめの読み込みに失敗しました: {type(e).__name__}", file=sys.stderr)
+        return {**empty, "lost": True}
 
 
 def _save_digest(work_dir: Path, state: dict) -> None:
@@ -212,13 +224,22 @@ def _save_digest(work_dir: Path, state: dict) -> None:
     os.replace(tmp, work_dir / DIGEST_FILE)
 
 
-def record_for_digest(work_dir: Path, job_id: str, status: str) -> None:
+def record_for_digest(
+    work_dir: Path, job_id: str, status: str, note: str | None = None
+) -> None:
     """失敗を数える。後で成功したら「回復」にする。"""
     state = _load_digest(work_dir)
     entry = state["jobs"].get(job_id)
     if status != "ok":
-        count = entry["count"] + 1 if entry else 1
-        state["jobs"][job_id] = {"count": count, "recovered": False}
+        entry = entry or {"count": 0, "notes": []}
+        notes = entry["notes"]
+        if note and note not in notes:
+            notes = [*notes, note]
+        state["jobs"][job_id] = {
+            "count": entry["count"] + 1,
+            "recovered": False,
+            "notes": notes,
+        }
     elif entry:
         entry["recovered"] = True
     else:
@@ -249,25 +270,29 @@ def send_daily_digest(work_dir: Path, emit, now: datetime) -> None:
     except FileNotFoundError:
         halt = None
     jobs = sorted(state["jobs"].items())
-    if jobs or (halt or "").startswith("manual"):
+    if jobs or state["lost"] or (halt or "").startswith("manual"):
+        details = [
+            f"{name.removeprefix('carewell-')}×{e['count']}"
+            + "".join(f" {note}" for note in e["notes"])
+            + ("" if e["recovered"] else "(未回復)")
+            for name, e in jobs
+        ]
+        if state["lost"]:
+            details.append("集計が壊れていたため、一部の失敗が失われています")
         event = {
             "event": "daily_digest",
             # 通知の件名に入れるため、値は文字列にする
             "failed": str(sum(e["count"] for _, e in jobs)),
             "unrecovered": str(sum(not e["recovered"] for _, e in jobs)),
             "halt": halt or "なし",
-            "jobs": ", ".join(
-                f"{name.removeprefix('carewell-')}×{e['count']}"
-                + ("" if e["recovered"] else "(未回復)")
-                for name, e in jobs
-            ),
+            "jobs": ", ".join(details),
         }
         try:
             emit(event)
         except Exception as e:  # noqa: BLE001 まとめの失敗で収集を止めない
             print(f"まとめの送信に失敗しました: {type(e).__name__}", file=sys.stderr)
             return
-    _try_save_digest(work_dir, {"last_date": today, "jobs": {}})
+    _try_save_digest(work_dir, {"last_date": today, "jobs": {}, "lost": False})
 
 
 def run_cycle(
@@ -314,7 +339,7 @@ def run_cycle(
             allowed = still_allowed(job)
         except Exception as e:  # noqa: BLE001 確認できなければ実行しない
             # 一時的な失敗はまとめに回す。続く場合は次の周回の開始時に crashed になる
-            record_for_digest(work_dir, job["name"], "failed")
+            record_for_digest(work_dir, job["name"], "failed", "中断")
             report({"event": "interrupted", "error_type": type(e).__name__})
             return
         if not allowed:
@@ -341,7 +366,8 @@ def run_cycle(
             halt.write_text(reason, encoding="utf-8")
             failures = 0  # HALTを消せば、数え直して再開する
         state_file.write_text(json.dumps({"failures": failures}), encoding="utf-8")
-        record_for_digest(work_dir, job["name"], status)
+        note = "メンテナンス" if status == "maintenance" else result.get("outcome")
+        record_for_digest(work_dir, job["name"], status, note)
         report({"event": "result", "job": job["name"], **result})
         report({"event": "alive"})
         if reason:
